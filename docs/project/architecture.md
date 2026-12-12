@@ -1,8 +1,18 @@
 # Architecture
 
-> **Status:** planned. The banking logic is not implemented yet; this page describes the
-> intended design derived from [requirements.md](requirements.md) and will be updated as the
-> code is written.
+> **Status:** planned. The banking logic is not implemented yet. This page describes the design
+> agreed in the owner's design session of 2026-12-12, based on [requirements.md](requirements.md).
+> It is built step by step by the change requests in the [inbox](inbox/README.md) and will be
+> updated as the code is written.
+
+## Scope in one paragraph
+
+A bank with **clients**, each owning one or more **accounts** in **USD, EUR or PLN**. Customers
+log in (OAuth2 + JWT) and deposit, withdraw and transfer on their own accounts. Transfers go
+between accounts of the same currency and are atomic. Every balance change is an immutable
+entry in an append-only **ledger**, from which statements are built. **Admins** manage clients and
+accounts, see bank-wide balances, and leave a trail in an **audit log**. Nothing financial is
+ever deleted: clients and accounts are soft-closed, and a hard close only anonymises personal data.
 
 ## Package layout
 
@@ -10,148 +20,248 @@ The requirements say "each class should be in a separate file, following a modul
 We read that as **"modular, not one big file"**, applied as follows (owner's decision,
 2026-12-12):
 
-- **Domain and service classes** (`Client`, `Transaction`, `Bank`, repositories): one main class
-  per module, as the requirement says.
+- **Domain and service classes** (`Client`, `Account`, `Transaction`, `Bank`, repositories): one
+  main class per module, as the requirement says.
 - **Small, tightly related classes stay together** in one module, which is the normal Python
   convention:
   - all custom exceptions live in `exceptions.py`, under one `BankingError` base class;
-  - a class's helper `Enum` (e.g. `TransactionType`) may sit next to the class that uses it;
+  - a class's helper `Enum` (e.g. `TransactionType`, `AccountStatus`) may sit next to the class that uses it;
   - Pydantic request/response schemas are grouped per resource (see the API layout below).
 
 This is a deliberate interpretation, not an oversight: reviewers should not flag it.
 
+The layout below is the target; exact module names are settled in each CR's plan.
+
 ```
 src/banking/
-├── __init__.py       # re-exports the public classes: from banking import Bank
-├── py.typed          # marker telling type checkers this package ships type hints
-├── client.py         # Client: id, name, balance (property), transaction history   [sync]
-├── transaction.py    # Transaction: one deposit or withdrawal record                [sync]
-├── exceptions.py     # custom exception hierarchy                                     [sync]
-├── repository.py     # ClientRepository Protocol (async interface)                    [async]
-├── in_memory_repository.py  # InMemoryClientRepository: dict-backed implementation    [async]
-├── bank.py           # Bank: async service, coordinates repository + per-client locks [async]
-└── api/              # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
-    ├── __init__.py
-    ├── main.py       # create_app() factory, lifespan, `app` for uvicorn
-    ├── dependencies.py   # get_bank() and the BankDep alias for Depends
-    ├── errors.py     # maps domain exceptions to HTTP status codes
-    ├── routes/
-    │   ├── clients.py       # /clients: create, get, delete, list balances
-    │   └── transactions.py  # /clients/{id}/deposits, /withdrawals, /statement
-    └── schemas/
-        ├── client.py        # ClientCreate, ClientOut
-        └── transaction.py   # TransactionCreate, TransactionOut, StatementOut
+├── __init__.py              # re-exports the public classes: from banking import Bank
+├── py.typed                 # marker telling type checkers this package ships type hints
+├── money.py                 # Currency (StrEnum) and Money value object               [sync]
+├── exceptions.py            # custom exception hierarchy                              [sync]
+├── client.py                # Client: id, name (renamable), status                    [sync]
+├── account.py               # Account: id, client_id, currency, balance (property)    [sync]
+├── transaction.py           # Transaction (immutable ledger entry) + TransactionType  [sync]
+├── statement.py             # Statement read model                                    [sync]
+├── user.py                  # User: login, password hash, role                        [sync]
+├── audit.py                 # AuditEntry + AuditAction                                [sync]
+├── repositories.py          # async Protocols for all repositories                    [async]
+├── in_memory/               # in-memory repository implementations                    [async]
+├── unit_of_work.py          # all-or-nothing commit (async context manager)           [async]
+├── bank.py                  # Bank: async service, per-account locks, clock           [async]
+└── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
+    ├── main.py              # create_app() factory, lifespan, `app` for uvicorn
+    ├── dependencies.py      # get_bank(), current user, role checks
+    ├── security.py          # JWT and password hashing
+    ├── errors.py            # maps domain exceptions to RFC 9457 problem responses
+    ├── idempotency.py       # Idempotency-Key handling
+    ├── routes/              # auth, me, clients, accounts, transfers, admin
+    └── schemas/             # Pydantic schemas, grouped per resource
 ```
 
-Following the interpretation above, Pydantic schemas are small data contracts, so the request
-and response models for one resource share a module.
+## Domain model
+
+```
+User (username, password hash, role ADMIN|CUSTOMER, is_active)
+  └─1:1 (customers only)─▶ Client (id, name, status ACTIVE|CLOSED|ANONYMISED)
+                             └─1:N─▶ Account (id, currency USD|EUR|PLN, balance, status OPEN|CLOSED)
+                                       └─1:N─▶ Transaction  (stored in the ledger, not on Account)
+```
+
+- **IDs** are `uuid4`, generated when the object is created. There is no class-level counter (hidden global state).
+- **Money** is a frozen `Money(amount: Decimal, currency: Currency)`. All three currencies use 2
+  decimal places. Amounts with more decimals are rejected, never rounded. `float` is never accepted.
+  Mixing currencies raises `CurrencyMismatchError`. There is no currency exchange.
+- **Client:** the name must be non-empty after stripping, max 100 characters, and duplicates are
+  allowed. An admin can rename a client.
+- **Account:** one currency. A client may have several accounts, including several in the same
+  currency. `balance` is a read-only `@property`. `deposit()` and `withdraw()` change it and
+  **return** a `Transaction`. They don't store history.
+- **Opening balance:** an initial balance > 0 is recorded as an opening `DEPOSIT`. Invariant:
+  **balance == sum of the account's ledger entries.**
+- **Transaction** (frozen dataclass): `id`, `account_id`, `client_id`, `client_name` (snapshot for
+  humans, kept after a rename), `type`, `amount`, `timestamp` (UTC), `balance_after`,
+  `performed_by` (user ID), optional `transfer_id` and `title`.
+  Types: `DEPOSIT`, `WITHDRAWAL`, `TRANSFER_OUT`, `TRANSFER_IN`, `CLOSING_PAYOUT`.
+- **Transfer:** double entry: a `TRANSFER_OUT` and a `TRANSFER_IN` sharing one `transfer_id`. Same
+  currency only, to any open account. Optional title, max 140 characters.
+- **Statement:** per account, optional date range, opening balance, transactions oldest first,
+  totals in and out, closing balance. There is no combined cross-currency statement.
+- **Time** comes from an injectable `clock: Callable[[], datetime]`, so tests use a fixed time.
 
 ## Sync core, async shell
 
 The project uses **async on purpose, as a teaching example** (owner's decision, see
 [python-guide/08-async.md](../python-guide/08-async.md)). The rule is:
 
-- **Domain classes are synchronous:** `Client`, `Transaction` and the exceptions only do
-  validation and arithmetic. There is nothing to wait for, so they stay plain and easy to test.
-- **The storage and service layers are async:** `ClientRepository` is an async `Protocol`.
-  The first implementation is in-memory; a file- or database-backed one could replace it later
-  without changing `Bank`.
-- **`Bank` is the async service** that callers use. It loads clients from the repository,
-  calls the synchronous domain methods, and saves the result.
-- **Per-client `asyncio.Lock`:** every deposit and withdrawal holds the client's lock across its
-  read-check-write sequence, so two concurrent withdrawals can never overdraw an account.
+- **Domain classes are synchronous:** `Money`, `Client`, `Account`, `Transaction`, `Statement` and the
+  exceptions only do validation and arithmetic. There is nothing to wait for, so they stay plain and easy to test.
+- **The storage and service layers are async:** each repository is an async `Protocol`, with
+  in-memory implementations first and SQLite later (CR 16), without changing `Bank`.
+- **`Bank` is the async service** that callers use. It loads objects from the repositories, calls
+  the synchronous domain methods, and saves the results through a Unit of Work.
 - The HTTP entry point is FastAPI, served by Uvicorn, which runs the event loop. A CLI or demo
   script, if added, would be the only place that calls `asyncio.run()`.
 
 ```
-HTTP ─▶ FastAPI routes (api/) ──await──▶ Bank (async service, locks) ──await──▶ ClientRepository
-                                                │                                    ▲
-                                                └── calls sync methods on ──▶ Client ┘ (stored/loaded)
-                                                                                └── creates ▶ Transaction
+HTTP ─▶ FastAPI routes (api/) ──await──▶ Bank (async service, locks, UoW) ──await──▶ Repositories
+                                               │                                         ▲
+                                               └── calls sync methods on ──▶ Account ────┘
+                                                                               └── returns ▶ Transaction ─▶ ledger
 ```
 
-Honest note: with an in-memory repository nothing really waits, so async brings no speed-up
+Honest note: with in-memory repositories nothing really waits, so async brings no speed-up
 here. Its value in this project is learning the patterns in a codebase small enough to read.
 
-Tests mirror this: `tests/test_bank.py`, `tests/test_client.py`, and so on.
+## Storage: repositories, ledger and Unit of Work
 
-## Classes
+- Repositories: clients, accounts, **transactions (the ledger)**, users, idempotency keys, audit log.
+- The ledger is **append-only**: no updates or deletes, ever. Transactions are linked to accounts
+  by ID, and are not an attribute of `Account`.
+- **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
+  block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
+  ledger entries) **atomic**. In SQLite (CR 16) it becomes a real database transaction.
+- For now everything is in memory and lost on restart. SQLite comes last, as low priority.
 
-### `Bank` (async)
+## Concurrency
 
-- Async service over a `ClientRepository`; the repository is passed into `__init__`
-  (dependency injection), so tests can use the in-memory one.
-- `await add_client(...)`, `await get_client(client_id)`, `await remove_client(client_id)`.
-- `await deposit(...)` / `await withdraw(...)`, each under the client's `asyncio.Lock`.
-- Displays the balances of all clients.
+- asyncio runs on one thread, and a task only pauses at an `await`. The danger is a
+  read-check-write sequence that spans an `await` (a lost update, e.g. two withdrawals both seeing
+  the same balance).
+- **One `asyncio.Lock` per account** (owner's decision) guards every read-check-write. Operations on
+  different accounts run in parallel.
+- **Transfers take both locks in sorted account-ID order**, which prevents deadlocks.
+- Validation happens before any change, and the Unit of Work guarantees all-or-nothing.
+- **Single server instance only** (owner's decision): in-memory locks don't work across processes.
+  Multi-instance safety would need database-level locking and is out of scope.
 
-### `ClientRepository` (async Protocol) and `InMemoryClientRepository`
+## Security
 
-- `add`, `get`, `remove`, `list_all`, `save`, all `async`.
-- The in-memory version stores clients in a `dict[int, Client]` and raises
-  `ClientNotFoundError` for unknown IDs.
+- **OAuth2 password flow + JWT** (FastAPI's `OAuth2PasswordBearer`). `POST /api/v1/auth/token`
+  returns a short-lived token (about 30 min), signed with PyJWT. Passwords are hashed with Argon2 (pwdlib).
+- **Roles:** `ADMIN` manages clients and accounts, sees reports and the audit log, and can operate
+  any account. `CUSTOMER` deposits, withdraws, transfers *from* and reads statements of **their own
+  accounts only**, and may transfer *to* any open account.
+- Another customer's account returns **404, exactly like a non-existent one**, so account IDs can't be probed.
+- The first admin and the JWT secret come from environment variables. Secrets are never committed.
+- `performed_by` on every transaction is the user from the token. Before auth exists (until CR 11),
+  a fixed "system" user ID is used.
+- **Idempotency:** deposit, withdrawal and transfer **require** an `Idempotency-Key` header. A
+  retry with the same key and body returns the first response without moving money again. The
+  same key with a different body returns 422. Keys are per user and kept for 24 h.
 
-### HTTP API (FastAPI)
+## Closing clients and accounts
 
-The owner decided to expose the system through a REST API built with FastAPI. Design rules
-(full guide: [python-guide/09-fastapi.md](../python-guide/09-fastapi.md)):
+- **Close account** (admin): only at balance 0. It becomes `CLOSED` and rejects operations, and its history is kept.
+- **Close client (soft)** (admin): each remaining balance is paid out with a `CLOSING_PAYOUT`
+  transaction ("paid out externally", no real integration). All accounts close, the login is
+  disabled, and the client becomes `CLOSED`. Everything stays readable.
+- **Hard close** (admin, only after a soft close): **anonymise**. The name is replaced and the login
+  is deleted, but the ledger is kept under the same IDs. It's irreversible and never deletes
+  financial records. (An automatic hard close after a retention period is on the later list.)
+- Every admin action is recorded in the **audit log** (`AuditEntry`: who, when, action, target,
+  details), in the same unit of work as the action itself.
+
+## HTTP API (FastAPI)
+
+Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastapi.md)):
 
 - **Thin routes:** each route validates input via a Pydantic schema, makes one `await` call on
   `Bank`, and returns a response schema. No business rules in `api/`.
-- **Schemas separate from domain classes:** `ClientOut` is the HTTP contract, `Client` is the
-  business object. Domain and service modules never import FastAPI or Pydantic.
-- **Dependency injection:** routes get the `Bank` through `Depends(get_bank)`; the instance is
-  created in the app's `lifespan` and stored on `app.state`.
-- **Central error mapping:** `ClientNotFoundError` → 404, `InsufficientFundsError` and
-  `InvalidAmountError` → 409; request validation errors → 422 (automatic).
+- **Schemas separate from domain classes.** Domain and service modules never import FastAPI or Pydantic.
+- **Dependency injection:** routes get the `Bank` through `Depends(get_bank)`. The instance is
+  created in the app's `lifespan`.
+- **Money in JSON is always a string** (`"100.50"`), never a JSON number, because JavaScript clients
+  parse numbers as floats.
+- All routes are under **`/api/v1`**.
 
-Planned endpoints (subject to change when implemented):
+| Who | Method | Path | Purpose |
+| --- | --- | --- | --- |
+| all | `POST` | `/auth/token` | log in, get a JWT |
+| all | `GET` | `/me`, `/me/accounts` | my profile and accounts |
+| admin | `POST` / `GET` | `/clients` | create a client (with its login) / list clients |
+| admin | `GET` / `PATCH` | `/clients/{id}` | get / rename a client |
+| admin | `POST` | `/clients/{id}/accounts` | open an account (currency, initial balance) |
+| admin | `POST` | `/clients/{id}/close` | soft close a client |
+| admin | `POST` | `/clients/{id}/anonymise` | hard close (after soft close) |
+| owner / admin | `GET` | `/accounts/{id}` | account details |
+| admin | `POST` | `/accounts/{id}/close` | close an account at balance 0 |
+| owner / admin | `POST` | `/accounts/{id}/deposits`, `/accounts/{id}/withdrawals` | money in or out (Idempotency-Key) |
+| owner / admin | `POST` | `/transfers` | transfer between same-currency accounts (Idempotency-Key) |
+| owner / admin | `GET` | `/accounts/{id}/statement?from=&to=` | statement |
+| admin | `GET` | `/admin/balances` | all clients' balances, totals per currency |
+| admin | `GET` | `/admin/audit-log` | admin actions, paginated |
 
-| Method | Path | Purpose |
+### Errors
+
+Every error, including FastAPI's own, is an **RFC 9457 problem response**
+(`application/problem+json`) with `type`, `title`, `status`, `detail` and our stable **`code`**. The
+`code` says *why*: a mistyped URL gives `404 route_not_found`, while our own 404 gives
+`account_not_found`. A plain-language page, `docs/project/api-errors.md` (CR 09), lists each HTTP
+status's standard meaning next to what each of our codes means. Mapping happens centrally in `api/errors.py`:
+
+| Status | Used for | Example codes |
 | --- | --- | --- |
-| `POST` | `/clients` | Add a client |
-| `GET` | `/clients` | List all clients and their balances |
-| `GET` | `/clients/{id}` | Get one client |
-| `DELETE` | `/clients/{id}` | Remove a client |
-| `POST` | `/clients/{id}/deposits` | Deposit money |
-| `POST` | `/clients/{id}/withdrawals` | Withdraw money |
-| `GET` | `/clients/{id}/statement` | Transaction statement |
-
-### `Client`
-
-- Unique ID (assigned automatically), name, and balance.
-- `balance` is a read-only `@property`; it only changes through `deposit()` and `withdraw()`.
-- Keeps its own list of `Transaction` objects and can produce a statement from them.
-
-### `Transaction`
-
-- Immutable record: client name, type (deposit / withdrawal), amount, date and time.
-- The type is an `Enum` rather than a free-form string, so typos are impossible.
+| 401 | missing, invalid or expired token; bad login | `not_authenticated` |
+| 403 | customer calling an admin endpoint | `forbidden` |
+| 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found` |
+| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `account_not_empty`, `client_not_closed` |
+| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `same_account_transfer`, `idempotency_key_reused`, request validation |
 
 ### Exceptions
 
-All errors derive from one base class so callers can catch "any banking error" at once:
+All errors derive from one base class so callers can catch "any banking error" at once. Each CR
+adds the ones it needs. The planned set:
 
 ```
 BankingError
-├── InvalidAmountError      # zero or negative deposit / withdrawal
-├── InsufficientFundsError  # withdrawal larger than balance
-└── ClientNotFoundError     # unknown client ID
+├── InvalidAmountError         # zero/negative, >2 decimals, negative opening balance
+├── CurrencyMismatchError      # mixing currencies
+├── InvalidClientNameError     # empty or too long name
+├── InsufficientFundsError     # withdrawal/transfer larger than balance
+├── ClientNotFoundError / AccountNotFoundError
+├── AccountClosedError         # operation on a closed account
+├── SameAccountTransferError
+└── (closing-related errors)   # account not empty, client not closed, already closed
 ```
+
+## Roadmap
+
+**Version 1.0.0** is defined as these 16 change requests in the [inbox](inbox/README.md), in dependency order: 01 Money and
+currencies, 02 Client, 03 Accounts and transactions, 04 Repositories and Unit of Work, 05 Bank:
+clients and accounts, 06 Deposits and withdrawals, 07 Transfers, 08 Statements and reports,
+09 API foundation, 10 API: money and statements, 11 Authentication and roles, 12 Idempotency
+keys, 13 Admin audit log, 14 Closing accounts and clients, 15 Hard close, 16 SQLite persistence.
+
+**Later list (no CR yet):** transfer reversal by an admin (a new pair of entries, never edits),
+automatic hard close after a retention period, multiple server instances. A UI (static frontend or
+a separate Django project) is also out of scope for now.
 
 ## Key design decisions
 
 | Decision | Reason |
 | --- | --- |
-| `decimal.Decimal` for money | `float` cannot represent values like 0.1 exactly, so sums drift (`0.1 + 0.2 != 0.3`). |
-| Balance as a read-only property | Enforces that every balance change goes through validated methods and creates a transaction. |
-| Custom exceptions | Callers can react to specific errors; messages stay clear and testable. |
-| All exceptions in one `exceptions.py` | The hierarchy reads as one unit, callers import from one place, and splitting five-line classes into files adds noise. Python's standard library and most libraries do the same. |
+| `decimal.Decimal` in a `Money` value object | `float` cannot represent values like 0.1 exactly; pairing amount and currency makes mixing currencies impossible by accident. |
+| Reject >2 decimals instead of rounding | Silent rounding is a silent failure. |
+| Accounts per currency, several per client | The owner wants USD, EUR and PLN accounts, like a real bank. |
+| UUIDs created with the object | No shared counter or global state; unique without coordination. |
+| Opening balance recorded as a deposit | Keeps the invariant: balance == sum of the ledger. |
+| Separate append-only ledger | Auditing; statements filter by date; transfers write to one place. |
+| Double-entry transfers with `transfer_id` | Each account's history stays complete on its own. |
+| Unit of Work | Atomic (all-or-nothing) transfers; maps onto DB transactions later. |
+| Balance as a read-only property | Every balance change goes through validated methods and creates a transaction. |
+| Custom exceptions, all in `exceptions.py` | Callers can react to specific errors; the hierarchy reads as one unit. |
 | "One class per file" read as "modular" | One main class per module; small related classes (exceptions, enums, schemas) grouped. |
 | Sync domain, async repository + service | Teaches async where it belongs (I/O boundaries) without making pure logic noisy. |
-| FastAPI as a thin layer over the service | The API can change without touching business rules, and the rules are tested without HTTP. |
-| Pydantic schemas separate from domain classes | Decouples the public JSON contract from internal models. |
-| `asyncio.Lock` per client | Prevents race conditions between concurrent operations on the same account. |
+| `asyncio.Lock` per account, sorted for transfers | Prevents lost updates and deadlocks; single server instance only. |
+| Injectable clock | Deterministic tests without patching `datetime`. |
+| OAuth2 password flow + JWT, ADMIN/CUSTOMER | Standard FastAPI security; teaches authentication vs authorisation. |
+| "Not yours" == "not found" (404) | Doesn't reveal which account IDs exist. |
+| RFC 9457 problem details with a `code` | Industry standard, consistent errors; the `code` explains why. |
+| Money as JSON strings | Avoids float rounding in clients. |
+| Required Idempotency-Key on money POSTs | Retries never move money twice. |
+| Soft close; hard close anonymises | Financial records are never deleted; personal data can be. |
+| Admin audit log | Records who did which admin action. |
+| FastAPI as a thin layer; schemas separate from domain | The API can change without touching business rules, and rules are tested without HTTP. |
 | Every class has `__repr__` and `__str__` | `__repr__` helps debugging, `__str__` gives user-friendly output (required by the spec). |
 
 ---
