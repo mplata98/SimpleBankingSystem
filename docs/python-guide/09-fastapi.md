@@ -47,8 +47,10 @@ See [architecture](../project/architecture.md) for the module layout.
 
 ## 3. A route, step by step
 
+The examples on this page are **illustrative until CR 09**, which adds the first routes.
+
 ```python
-from decimal import Decimal
+from uuid import UUID
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
@@ -56,30 +58,31 @@ router = APIRouter(prefix="/clients", tags=["clients"])
 
 class ClientCreate(BaseModel):                       # request body schema
     name: str = Field(min_length=1, max_length=100)
-    initial_balance: Decimal = Field(default=Decimal("0"), ge=0, decimal_places=2)
 
 class ClientOut(BaseModel):                          # response schema
-    id: int
+    id: UUID
     name: str
-    balance: Decimal
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
-    client = await bank.add_client(body.name, body.initial_balance)
-    return ClientOut(id=client.id, name=client.name, balance=client.balance)
+    client = await bank.create_client(body.name)
+    return ClientOut(id=client.id, name=client.name)
 
 @router.get("/{client_id}")
-async def get_client(client_id: int, bank: BankDep) -> ClientOut:
+async def get_client(client_id: UUID, bank: BankDep) -> ClientOut:
     client = await bank.get_client(client_id)
-    return ClientOut(id=client.id, name=client.name, balance=client.balance)
+    return ClientOut(id=client.id, name=client.name)
 ```
 
 - `body: ClientCreate`: a Pydantic model parameter is read from the JSON body and validated.
   Invalid input returns **422** with a detailed error, before your code runs.
-- `client_id: int`: matches `{client_id}` in the path and is converted to `int`.
+- `client_id: UUID`: matches `{client_id}` in the path and is converted to a `UUID`; a malformed
+  ID returns 422.
 - `-> ClientOut`: the return type is the response schema. FastAPI validates and serialises it,
   and **drops any field not in the schema**, so internals never leak.
-- `Decimal` is serialised as a JSON string (`"100.00"`), which keeps money exact.
+- A client holds no money (its accounts do), so the client schemas have no balance. Money is sent
+  as a JSON **string** (`"100.50"`), never a number, so it stays exact (see
+  [architecture](../project/architecture.md)); the account schemas come with CR 10.
 
 **DO** declare the response type in the return annotation (or `response_model=`), always.
 **DO** set explicit status codes for non-200 success (`201` on create, `204` on delete).
@@ -122,7 +125,7 @@ from fastapi import FastAPI
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    app.state.bank = Bank(InMemoryClientRepository())   # startup
+    app.state.bank = Bank(...)  # startup; repositories, unit of work and clock (CR 05)
     yield
     # shutdown: close connections here
 
@@ -182,20 +185,20 @@ import pytest
 @pytest.fixture
 async def api() -> AsyncIterator[httpx.AsyncClient]:
     app = create_app()
-    bank = Bank(InMemoryClientRepository())
+    bank = Bank(...)  # repositories, unit of work and clock (CR 05)
     app.dependency_overrides[get_bank] = lambda: bank    # fresh, isolated state per test
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
 async def test_create_client_returns_201_and_body(api: httpx.AsyncClient) -> None:
-    response = await api.post("/clients", json={"name": "Ann", "initial_balance": "100.00"})
+    response = await api.post("/clients", json={"name": "Ann"})
 
     assert response.status_code == 201
-    assert response.json() == {"id": 1, "name": "Ann", "balance": "100.00"}
+    assert response.json()["name"] == "Ann"   # the ID is a random UUID, so check only the name
 
-async def test_create_client_with_negative_balance_returns_422(api: httpx.AsyncClient) -> None:
-    response = await api.post("/clients", json={"name": "Ann", "initial_balance": "-1"})
+async def test_create_client_with_empty_name_returns_422(api: httpx.AsyncClient) -> None:
+    response = await api.post("/clients", json={"name": ""})
 
     assert response.status_code == 422
 ```

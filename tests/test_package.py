@@ -4,14 +4,20 @@ from importlib.metadata import version
 
 import banking
 from banking import (
+    Account,
+    AccountClosedError,
+    AccountStatus,
     BankingError,
     Client,
     ClientStatus,
     Currency,
     CurrencyMismatchError,
+    InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
     Money,
+    Transaction,
+    TransactionType,
     require_positive,
 )
 
@@ -25,13 +31,19 @@ def test_public_names_are_importable_from_package() -> None:
     # __all__ declares exactly which names form the package's public API.
     assert set(banking.__all__) == {
         "__version__",
+        Account.__name__,
+        AccountClosedError.__name__,
+        AccountStatus.__name__,
         BankingError.__name__,
         Client.__name__,
         ClientStatus.__name__,
         Currency.__name__,
         CurrencyMismatchError.__name__,
+        InsufficientFundsError.__name__,
         InvalidAmountError.__name__,
         InvalidClientNameError.__name__,
         Money.__name__,
+        Transaction.__name__,
+        TransactionType.__name__,
         require_positive.__name__,
     }

@@ -5,9 +5,10 @@ Every error derives from ``BankingError``, so callers can catch all banking erro
 
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 if TYPE_CHECKING:  # type-only import: money.py imports this module at runtime
-    from banking.money import Currency
+    from banking.money import Currency, Money
 
 
 class BankingError(Exception):
@@ -15,7 +16,10 @@ class BankingError(Exception):
 
 
 class InvalidAmountError(BankingError):
-    """An amount is not acceptable: unparseable, not finite, >2 decimals, or not positive."""
+    """An amount is not acceptable.
+
+    Unparseable, not finite, more than 2 decimals, not positive, or above the maximum.
+    """
 
     def __init__(self, amount: Decimal | str, reason: str) -> None:
         super().__init__(f"Invalid amount {amount!s}: {reason}")
@@ -40,3 +44,23 @@ class InvalidClientNameError(BankingError):
         # messages end up in logs.
         super().__init__(f"Invalid client name: {reason}")
         self.reason = reason
+
+
+class InsufficientFundsError(BankingError):
+    """A debit (a withdrawal, later a transfer) is larger than the account balance."""
+
+    # Keyword-only (the bare *): both arguments are Money, so swapping them positionally would
+    # type-check and silently produce a wrong message.
+    def __init__(self, *, balance: "Money", requested: "Money") -> None:
+        # The wording names no operation: transfers (CR 07) raise the same error.
+        super().__init__(f"Insufficient funds: requested {requested}, balance is {balance}")
+        self.balance = balance
+        self.requested = requested
+
+
+class AccountClosedError(BankingError):
+    """An operation was attempted on a closed account."""
+
+    def __init__(self, account_id: UUID) -> None:
+        super().__init__(f"Account {account_id} is closed")
+        self.account_id = account_id

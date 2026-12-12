@@ -1,20 +1,37 @@
 """Tests for banking.exceptions: the hierarchy and the messages."""
 
+from decimal import Decimal
+from uuid import uuid4
+
 import pytest
 
 from banking.exceptions import (
+    AccountClosedError,
     BankingError,
     CurrencyMismatchError,
+    InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
 )
-from banking.money import Currency
+from banking.money import Currency, Money
 
 
 @pytest.mark.parametrize(
     "error_type",
-    [InvalidAmountError, CurrencyMismatchError, InvalidClientNameError],
-    ids=["invalid_amount", "currency_mismatch", "invalid_client_name"],
+    [
+        InvalidAmountError,
+        CurrencyMismatchError,
+        InvalidClientNameError,
+        InsufficientFundsError,
+        AccountClosedError,
+    ],
+    ids=[
+        "invalid_amount",
+        "currency_mismatch",
+        "invalid_client_name",
+        "insufficient_funds",
+        "account_closed",
+    ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
     assert issubclass(error_type, BankingError)
@@ -41,3 +58,23 @@ def test_invalid_client_name_error_message_names_reason() -> None:
 
     assert str(error) == "Invalid client name: must not be empty"
     assert error.reason == "must not be empty"
+
+
+def test_insufficient_funds_error_message_names_requested_amount_and_balance() -> None:
+    balance = Money(Decimal("100.00"), Currency.USD)
+    requested = Money(Decimal("100.01"), Currency.USD)
+
+    error = InsufficientFundsError(balance=balance, requested=requested)
+
+    assert str(error) == "Insufficient funds: requested 100.01 USD, balance is 100.00 USD"
+    assert error.balance == balance
+    assert error.requested == requested
+
+
+def test_account_closed_error_message_names_account_id() -> None:
+    account_id = uuid4()
+
+    error = AccountClosedError(account_id)
+
+    assert str(error) == f"Account {account_id} is closed"
+    assert error.account_id == account_id

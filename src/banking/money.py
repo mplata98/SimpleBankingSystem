@@ -10,6 +10,9 @@ from banking.exceptions import CurrencyMismatchError, InvalidAmountError
 DECIMAL_PLACES: Final = 2
 """All supported currencies use 2 decimal places (cents / grosze)."""
 
+MAX_AMOUNT: Final = Decimal("999999999999999.99")
+"""Largest absolute amount. Keeps every sum of two amounts exact in Decimal's 28-digit context."""
+
 
 class Currency(StrEnum):
     """Currencies the bank holds accounts in."""
@@ -28,8 +31,8 @@ class Money:
 
     Raises (on construction):
         TypeError: If amount is not a Decimal or currency is not a Currency.
-        InvalidAmountError: If amount is not finite (NaN, Infinity) or has more than
-            2 decimal places.
+        InvalidAmountError: If amount is not finite (NaN, Infinity), has more than
+            2 decimal places, or its absolute value exceeds MAX_AMOUNT.
     """
 
     amount: Decimal
@@ -53,6 +56,11 @@ class Money:
             raise InvalidAmountError(self.amount, "must be a finite number")
         if exponent < -DECIMAL_PLACES:
             raise InvalidAmountError(self.amount, f"more than {DECIMAL_PLACES} decimal places")
+        # The bound keeps every Money below 10^15, so the exact sum or difference of two has at
+        # most 18 digits and never rounds in Decimal's default 28-digit context. copy_abs() is
+        # exact; abs() would round to the context precision first.
+        if self.amount.copy_abs() > MAX_AMOUNT:
+            raise InvalidAmountError(self.amount, f"exceeds the maximum of {MAX_AMOUNT}")
 
     @classmethod
     def parse(cls, amount: str, currency: Currency) -> Self:
@@ -60,8 +68,8 @@ class Money:
 
         Raises:
             TypeError: If amount is not a str (Decimal() would silently accept a float).
-            InvalidAmountError: If the text is not a number, is not finite, or has more than
-                2 decimal places.
+            InvalidAmountError: If the text is not a number, is not finite, has more than
+                2 decimal places, or its absolute value exceeds MAX_AMOUNT.
         """
         # Type hints are not enforced at runtime, so guard untyped callers (JSON, REPL).
         if not isinstance(amount, str):

@@ -1,7 +1,7 @@
 # Architecture
 
-> **Status:** in progress. CR 01 (money and currencies) and CR 02 (client) are implemented; the
-> rest is planned.
+> **Status:** in progress. CR 01 (money and currencies), CR 02 (client) and CR 03 (accounts and
+> transactions) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -86,6 +86,12 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     dicts and `in` checks.
   - **Zero and negative** amounts are valid `Money` (balances, differences). Operations check
     "must be positive" with the `require_positive(money)` guard, which raises `InvalidAmountError`.
+  - **Upper bound** (CR 03): the absolute amount must not exceed `MAX_AMOUNT`
+    (`999999999999999.99`, just under 10^15), else `InvalidAmountError`. Why: `Decimal`'s default
+    context keeps 28 significant digits, so `Decimal("1E+30") + Decimal("0.01")` silently loses
+    the cent. With every `Money` below 10^15, the exact sum or difference of two has at most 18
+    digits, so `+` and `-` can never round; a result above the bound raises instead. It also
+    rejects absurd input such as `1E+1000000`. The check uses `copy_abs()`, which is exact.
 - **Client:** the name must be non-empty after stripping, max 100 characters, and duplicates are
   allowed. An admin can rename a client. Details (implemented in `client.py`, CR 02):
   - **`Client` is a plain class, not a dataclass:** it is an *entity* (identity matters), not a value
@@ -105,18 +111,57 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     property when it adds `close()`, without changing any reader.
 - **Account:** one currency. A client may have several accounts, including several in the same
   currency. `balance` is a read-only `@property`. `deposit()` and `withdraw()` change it and
-  **return** a `Transaction`. They don't store history.
+  **return** a `Transaction`. They don't store history. Details (implemented in `account.py`,
+  CR 03):
+  - **A plain class with `__slots__`**, an entity like `Client` (identity equality). `id` (a
+    `uuid4`), `client_id` and `currency` are `Final`. There is no history attribute, and
+    `__slots__` makes that structural.
+  - **`status`** is an `AccountStatus` `StrEnum` (`OPEN`, `CLOSED`), a plain attribute until
+    CR 14 adds `close()`.
+  - **The owning `Client` is passed to each operation** (`client=`), because the transaction
+    snapshots the client's current name and the account knows only `client_id`. The account checks
+    `client.id == self.client_id` and raises `ValueError` otherwise (a programming error in the
+    caller). Passing the object rather than a name string lets the account verify ownership.
+  - **Check order** for `deposit` / `withdraw`: programming errors (`TypeError` for non-`Money` or
+    non-`Client`, `ValueError` for the wrong client), then `AccountClosedError`, then
+    `CurrencyMismatchError`, then `InvalidAmountError` (not positive, or a deposit that would push
+    the balance over `MAX_AMOUNT`), then, for withdrawals only, `InsufficientFundsError`. A
+    withdrawal may take the balance to exactly zero.
+  - **Build first, assign last:** every check, and building the `Transaction` (including calling
+    the clock), happens before the balance changes, so any failure leaves the account unchanged
+    with nothing to roll back. The private `_record()` is the only code that writes the balance.
 - **Opening balance:** an initial balance > 0 is recorded as an opening `DEPOSIT`. Invariant:
-  **balance == sum of the account's ledger entries.**
+  **balance == sum of the account's ledger entries.** `Account(client_id, currency)` creates an
+  empty account (no transaction); the alternative constructor
+  `Account.open(client, currency, initial_balance, *, performed_by, clock)` returns
+  `(account, opening_transaction | None)`: `None` for a zero balance, `InvalidAmountError` for a
+  negative one.
 - **Transaction** (frozen dataclass): `id`, `account_id`, `client_id`, `client_name` (snapshot for
   humans, kept after a rename), `type`, `amount`, `timestamp` (UTC), `balance_after`,
   `performed_by` (user ID), optional `transfer_id` and `title`.
-  Types: `DEPOSIT`, `WITHDRAWAL`, `TRANSFER_OUT`, `TRANSFER_IN`, `CLOSING_PAYOUT`.
+  Types: `DEPOSIT`, `WITHDRAWAL`, `TRANSFER_OUT`, `TRANSFER_IN`, `CLOSING_PAYOUT`. Details
+  (implemented in `transaction.py`, CR 03):
+  - **Frozen, slotted and `kw_only`:** immutable, with value equality and a hash; every field is
+    passed by name, because 11 fields (several of the same type) are easy to swap positionally.
+    `id` defaults to a fresh `uuid4()`; `timestamp` deliberately has no default.
+  - **`amount` is always positive;** the type gives the direction. The read-only `signed_amount`
+    property returns `+amount` for credits (`DEPOSIT`, `TRANSFER_IN`) and `-amount` for debits,
+    so the invariant is `sum(t.signed_amount for t in transactions) == balance`.
+  - **The timestamp must have `tzinfo is datetime.UTC`**, else `ValueError`. That rejects naive
+    datetimes and other zones, including zero-offset ones such as GMT or `Europe/London` in winter,
+    whose offset is only *sometimes* zero. Callers with another UTC object convert with
+    `.astimezone(UTC)`.
+  - Until authentication (CR 11), callers pass `SYSTEM_USER_ID` (the nil UUID, in
+    `transaction.py`) as `performed_by`.
 - **Transfer:** double entry: a `TRANSFER_OUT` and a `TRANSFER_IN` sharing one `transfer_id`. Same
   currency only, to any open account. Optional title, max 140 characters.
 - **Statement:** per account, optional date range, opening balance, transactions oldest first,
   totals in and out, closing balance. There is no combined cross-currency statement.
-- **Time** comes from an injectable `clock: Callable[[], datetime]`, so tests use a fixed time.
+- **Time** comes from an injectable `clock: Callable[[], datetime]` (the `Clock` type alias in
+  `transaction.py`), so tests use a fixed time. The clock is **passed to each operation**
+  (`clock=`, default `utc_now`), not stored on the account: repositories copy accounts (CR 04) and
+  SQLite rebuilds them (CR 16), and neither should carry a function. The `Bank` (CR 05) owns one
+  clock and passes it to every call.
 
 ## Sync core, async shell
 
@@ -244,7 +289,7 @@ adds the ones it needs. The planned set:
 
 ```
 BankingError
-├── InvalidAmountError         # zero/negative, >2 decimals, negative opening balance
+├── InvalidAmountError         # zero/negative, >2 decimals, above the maximum, negative opening balance
 ├── CurrencyMismatchError      # mixing currencies
 ├── InvalidClientNameError     # empty or too long name
 ├── InsufficientFundsError     # withdrawal/transfer larger than balance
