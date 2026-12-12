@@ -40,7 +40,10 @@ number, so a feature folder's `NNN` may differ from the prefix here.
 | 13 Admin audit log | 11 |
 | 14 Closing accounts and clients | 06, 11, 13 |
 | 15 Hard close (anonymise) | 14 |
-| 16 SQLite persistence | 04; planned last, low priority |
+
+CR 16 SQLite persistence was **dropped** from version 1.0.0 by the owner on 2026-12-13 (the app
+is feature complete without a database); its record is in
+[`features/016-sqlite-persistence/`](../features/016-sqlite-persistence/notes.md).
 
 Where there is freedom: 07 and 08 can swap, 09 can start right after 05, and 12 and 13 can swap.
 

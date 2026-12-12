@@ -249,7 +249,7 @@ The real Protocols in this repo are the storage interfaces in
 [`repositories.py`](../../src/banking/repositories.py) (`ClientRepository`, `AccountRepository`,
 `TransactionRepository`) and [`unit_of_work.py`](../../src/banking/unit_of_work.py). The
 `InMemory*` classes in [`in_memory/`](../../src/banking/in_memory/) satisfy them without
-inheriting from them, and SQLite versions can follow (CR 16) without `Bank` changing. Because
+inheriting from them, and a database version could follow later without `Bank` changing. Because
 there is no `implements`, mypy compares a class with a Protocol **where a concrete object is used
 as the Protocol type**, so you choose that place. Here it is the unit of work's properties:
 `InMemoryUnitOfWork.clients` is declared to return `ClientRepository` and returns an

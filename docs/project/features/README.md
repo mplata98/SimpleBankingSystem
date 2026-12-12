@@ -53,6 +53,7 @@ The scribe updates the status after every step.
 | 002 | Client | Done | [request](002-client/request.md) | [plan](002-client/plan.md) | [plan review 1](002-client/reviews/plan-review-1.md), [plan review 2](002-client/reviews/plan-review-2.md), [code review 1](002-client/reviews/code-review-1.md) | [notes](002-client/notes.md) |
 | 003 | Accounts and transactions | Done | [request](003-accounts-and-transactions/request.md) | [plan](003-accounts-and-transactions/plan.md) | [plan review 1](003-accounts-and-transactions/reviews/plan-review-1.md), [plan review 2](003-accounts-and-transactions/reviews/plan-review-2.md), [code review 1](003-accounts-and-transactions/reviews/code-review-1.md) | [notes](003-accounts-and-transactions/notes.md) |
 | 004 | Repositories and Unit of Work | Done | [request](004-repositories-and-unit-of-work/request.md) | [plan](004-repositories-and-unit-of-work/plan.md) | [plan review 1](004-repositories-and-unit-of-work/reviews/plan-review-1.md), [plan review 2](004-repositories-and-unit-of-work/reviews/plan-review-2.md), [code review 1](004-repositories-and-unit-of-work/reviews/code-review-1.md) | [notes](004-repositories-and-unit-of-work/notes.md) |
+| 016 | SQLite persistence | Dropped | [request](016-sqlite-persistence/request.md) | - | - | [notes](016-sqlite-persistence/notes.md) |
 
 ---
 

@@ -35,7 +35,7 @@ def new_uow(storage: InMemoryStorage) -> UnitOfWorkFactory:
     """Creates units of work over ``storage``, the way Bank (CR 05) will receive them.
 
     Typed with the Protocol alias, so tests talk to the interfaces and mypy checks that
-    InMemoryUnitOfWork satisfies UnitOfWork. CR 16 can parametrize this fixture to run the same
-    tests against SQLite.
+    InMemoryUnitOfWork satisfies UnitOfWork. A future database adapter could parametrize this
+    fixture to run the same tests against it.
     """
     return lambda: InMemoryUnitOfWork(storage)
