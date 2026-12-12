@@ -18,6 +18,8 @@ where you can see it.
 
 ## Control and safety
 
+- **Write commit messages machines can read.** Conventional Commits let release-please version
+  and document releases automatically; the agents write them that way, and CI checks PR titles.
 - **Work on a branch, merge through a PR.** Every feature has its own `feature/NNN-slug` branch;
   `main` only changes through a pull request you merge after CI passes.
 - **A human approves the irreversible steps.** The plan before coding, and every commit. `git push`

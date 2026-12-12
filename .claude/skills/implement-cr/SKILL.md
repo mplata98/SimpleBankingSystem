@@ -126,7 +126,9 @@ Should-fix items or deviations from the plan, and a proposed commit message
      `docs/project/features/README.md`, and the CR's removal from `docs/project/inbox/`.
   3. If `pyproject.toml` changed, run `pip-audit --skip-editable`; on any finding, stop and
      report it to the owner.
-  4. Commit with the plain message ("Add <feature> (CR-NNN)" plus a short body). **No**
+  4. Commit with a **Conventional Commit** message (rules in `CLAUDE.md`, Git section): usually
+     `feat: add <feature> (CR-NNN)`; `fix: ...` for a bug-fix CR; `feat!: ...` plus a
+     `BREAKING CHANGE:` footer if it breaks existing behaviour or the API. Add a short body. **No**
      `Co-Authored-By` trailer, "Generated with Claude Code" line or session link: see the hard
      rule in `CLAUDE.md`. The gitleaks pre-commit hook scans the commit; if it blocks, fix the
      file, log it with the scribe, tell the owner, and never use `--no-verify`. Then check
@@ -146,8 +148,11 @@ Tell the owner in a few lines: the feature status, the commit and branch, where 
 1. **Publish the branch:** VS Code Source Control → *Publish Branch* / *Sync Changes*
    (or `git push -u origin feature/NNN-slug`).
 2. **Open a pull request** from `feature/NNN-slug` into `main` on GitHub (VS Code and GitHub
-   both offer a button after the push). Suggest a title ("Add <feature> (CR-NNN)") and a short
-   description linking `docs/project/features/NNN-slug/`, with no AI attribution.
+   both offer a button after the push). Suggest a **Conventional Commit title**, the same as the
+   commit subject (`feat: add <feature> (CR-NNN)`), and a short description linking
+   `docs/project/features/NNN-slug/`, with no AI attribution. The PR-title check enforces the
+   format.
 3. **Wait for CI and the security scan** on the PR. If something fails, the owner can ask Claude
    to fix it on the same branch.
-4. **Merge on GitHub**, then locally `git switch main` and `git pull`.
+4. **Squash-merge on GitHub** (the PR title becomes the commit on `main`), then locally
+   `git switch main` and `git pull`. release-please then adds the change to the open Release PR.

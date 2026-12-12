@@ -47,7 +47,10 @@ architect ──▶ plan.md ──▶ reviewer (plan mode) ──revise?──�
                                      commit on feature/NNN-slug
                                                    │
                                                    ▼
-                          YOU push the branch, open a PR, CI runs, YOU merge into main
+                          YOU push the branch, open a PR, CI runs, YOU squash-merge into main
+                                                   │
+                                                   ▼
+                       release-please adds it to the Release PR; YOU merge that to release
 
 scribe ✎ logs to notes.md after every box above
 ```
@@ -100,7 +103,12 @@ When the commit is done, the rest is yours:
 2. Open a pull request into `main` on GitHub.
 3. CI and the security scan run on the PR. If something fails, ask Claude to fix it on the
    same branch and push again.
-4. Merge on GitHub, then `git switch main` and `git pull` locally.
+4. Squash-merge on GitHub, then `git switch main` and `git pull` locally.
+
+Commit messages and PR titles follow **Conventional Commits** (`feat: add transfers (CR-003)`):
+`/implement-cr` writes them that way, a CI check enforces the PR title, and release-please uses
+them to bump the version and write `CHANGELOG.md`. See
+[development: commit messages and releases](../project/development.md#commit-messages-conventional-commits).
 
 Why: `main` always holds reviewed, CI-tested work; the PR page becomes one more readable record
 of the feature (diff, checks, discussion); and separate branches let features be developed in
