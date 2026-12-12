@@ -13,13 +13,23 @@ Development agents must follow the **DO** / **DON'T** rules. It builds on
 
 ```
 tests/
-├── conftest.py          # shared fixtures, auto-discovered by pytest
+├── conftest.py          # shared fixtures (client, account, storage, new_uow), found by pytest
+├── helpers.py           # shared plain helpers: usd(), FIXED_TIME, fixed_clock()
 ├── test_client.py       # tests for src/banking/client.py
-├── test_bank.py         # tests for src/banking/bank.py
-└── test_transaction.py  # tests for src/banking/transaction.py
+├── test_transaction.py  # tests for src/banking/transaction.py
+└── in_memory/           # mirrors src/banking/in_memory/
+    ├── test_in_memory_client_repository.py   # tests for in_memory/client_repository.py
+    └── test_in_memory_unit_of_work.py        # tests for in_memory/unit_of_work.py
 ```
 
-**DO** create one test file per module: `src/banking/<name>.py` → `tests/test_<name>.py`.
+**DO** create one test file per module: `src/banking/<name>.py` → `tests/test_<name>.py`, and
+mirror subpackages as folders.
+**DO** keep test file basenames unique across `tests/`. Without `__init__.py`, pytest and mypy
+treat every test file as a top-level module named after its file, so two `test_unit_of_work.py`
+files clash ("import file mismatch", "Duplicate module named"). **Tie-breaker:** prefix with the
+subpackage, as in `tests/in_memory/test_in_memory_unit_of_work.py` for
+`src/banking/in_memory/unit_of_work.py` (`src/banking/unit_of_work.py` may get its own
+`tests/test_unit_of_work.py` one day).
 **DO** name tests after the behaviour, so a failure reads like a bug report:
 `test_<action>_<condition>_<expected_result>`.
 
@@ -36,6 +46,12 @@ def test_withdraw_valid_amount_reduces_balance() -> None: ...
 
 **DON'T** add `__init__.py` to `tests/`. With the src layout and an installed package it's not
 needed, and leaving it out keeps tests from accidentally importing local files.
+
+`from helpers import usd` works because pytest's default ("prepend") import mode puts `tests/` on
+`sys.path` when it loads `tests/conftest.py`, and mypy finds `helpers.py` next to the files it
+checks. If the project ever switches to `--import-mode=importlib` (which pytest recommends for
+new projects), add `pythonpath = ["tests"]` to `[tool.pytest.ini_options]` (see
+[pytest import modes](https://docs.pytest.org/en/stable/explanation/pythonpath.html)).
 
 ---
 
@@ -89,11 +105,12 @@ A fixture is a function that provides a ready-made object. pytest injects it by 
 **parameter name**.
 
 ```python
-# tests/test_account.py  (fixtures used only by this file live in it)
+# tests/conftest.py  (fixtures used by several test files)
 import pytest
 
-from banking import Account, Client, Currency, Money
+from banking import Account, Client, Currency
 from banking.transaction import SYSTEM_USER_ID
+from helpers import fixed_clock, usd
 
 @pytest.fixture
 def client() -> Client:
@@ -101,11 +118,12 @@ def client() -> Client:
 
 @pytest.fixture
 def account(client: Client) -> Account:
-    """An open USD account of ``client`` holding 100.00 USD."""
+    """An open USD account of ``client`` holding 100.00 USD (not stored anywhere yet)."""
     return Account.open(
         client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
     )[0]
 
+# tests/test_account.py
 def test_deposit_increases_balance(account: Account, client: Client) -> None:
     account.deposit(usd("50.25"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
 
@@ -113,22 +131,30 @@ def test_deposit_increases_balance(account: Account, client: Client) -> None:
 ```
 
 The `account` fixture asks for the `client` fixture by naming it as a parameter, and the test gets
-the **same** `client` object, so it can pass the account's owner to `deposit`. `usd("100.00")` is
-a one-line helper in the test file that builds `Money(Decimal("100.00"), Currency.USD)`;
-`fixed_clock` is explained in section 7.
+the **same** `client` object, so it can pass the account's owner to `deposit`.
+
+`usd("100.00")` builds `Money(Decimal("100.00"), Currency.USD)`. It lives in
+[`tests/helpers.py`](../../tests/helpers.py) with `FIXED_TIME` and `fixed_clock` (section 7) and
+is imported as `from helpers import usd`. It is a plain function, not a fixture, because it is
+also called inside `@pytest.mark.parametrize` lists, where fixtures aren't available, and pytest
+discourages importing `conftest.py`. Rule of thumb: **fixtures in `conftest.py`, plain helpers
+in `helpers.py`**.
 
 ```python
 # tests/conftest.py  (illustrative: `Bank` arrives in CR 05)
 @pytest.fixture
-def bank() -> Bank:
-    return Bank(...)  # repositories, unit of work and clock, as CR 05's plan settles them
+def bank(new_uow: UnitOfWorkFactory) -> Bank:
+    return Bank(...)  # unit-of-work factory and clock (CR 05)
 
 # tests/test_bank.py  (async service: async test, see section 10)
 async def test_get_client_returns_created_client(bank: Bank) -> None:
     client = await bank.create_client("Ann Smith")
 
-    assert await bank.get_client(client.id) is client
+    assert (await bank.get_client(client.id)).id == client.id
 ```
+
+Repositories hand out **copies** (CR 04), and `Client` keeps identity equality, so a loaded client
+is never `is` (or `==`) the one you created. Compare the `id` and the fields that matter.
 
 **DO** put fixtures used by several files in `tests/conftest.py`; fixtures for one file stay in
 that file.
@@ -170,7 +196,27 @@ operation fails.
 **DO** raise the most specific exception type; `pytest.raises(Exception)` passes on any bug.
 **DO** use `match=` (a regex) to check the message when the message matters to users.
 **DO** check that a failed operation left **no side effects** (balance, stored records).
-**DO** put only the failing call inside the `with` block.
+**DO** put only the failing call inside the `with` block. ruff's `PT012` rule enforces it.
+
+When the code that raises needs an open `async with` block, keep the block outside
+`pytest.raises`. When the exception must escape the **whole** block (a rollback test), name the
+block as a local coroutine and await that single call:
+
+```python
+# One call that raises: open the block outside, keep pytest.raises to one statement.
+async with new_uow() as uow:
+    with pytest.raises(ClientNotFoundError, match=re.escape(f"Client {unknown_id} not found")):
+        await uow.clients.get(unknown_id)
+
+# The block itself is the subject (tests/in_memory/test_in_memory_unit_of_work.py).
+async def transfer_then_crash() -> None:
+    async with new_uow() as uow:
+        ...                                  # load both accounts, update both, append both
+        raise SimulatedCrashError
+
+with pytest.raises(SimulatedCrashError):
+    await transfer_then_crash()
+```
 
 ---
 
@@ -223,12 +269,13 @@ function with no arguments that returns a `datetime`. Production code uses the d
 CR 05, the `Bank`'s clock); tests pass a function that always returns the same time:
 
 ```python
-# tests/test_account.py
-FIXED_TIME = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
+# tests/helpers.py
+FIXED_TIME: Final = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
 
 def fixed_clock() -> datetime:
     return FIXED_TIME
 
+# tests/test_account.py
 def test_deposit_returns_deposit_transaction(account: Account, client: Client) -> None:
     tx = account.deposit(
         usd("50.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
@@ -303,7 +350,7 @@ in auto mode, so async tests and fixtures are written like normal ones, just wit
 async def test_create_client_registers_client(bank: Bank) -> None:
     client = await bank.create_client("Ann Smith")
 
-    assert await bank.get_client(client.id) is client
+    assert (await bank.get_client(client.id)).id == client.id   # a copy: compare IDs
 ```
 
 **DO** keep domain-class tests (`Client`, `Account`, `Transaction`) synchronous; they have nothing

@@ -64,3 +64,23 @@ class AccountClosedError(BankingError):
     def __init__(self, account_id: UUID) -> None:
         super().__init__(f"Account {account_id} is closed")
         self.account_id = account_id
+
+
+# The not-found messages hold the ID only: no names (personal data), and from CR 10 the API
+# answers "not yours" with the same 404, so the message never says whose the record is.
+
+
+class ClientNotFoundError(BankingError):
+    """No client with the given ID is stored."""
+
+    def __init__(self, client_id: UUID) -> None:
+        super().__init__(f"Client {client_id} not found")
+        self.client_id = client_id
+
+
+class AccountNotFoundError(BankingError):
+    """No account with the given ID is stored."""
+
+    def __init__(self, account_id: UUID) -> None:
+        super().__init__(f"Account {account_id} not found")
+        self.account_id = account_id

@@ -1,0 +1,150 @@
+"""InMemoryStorage (the committed data) and InMemoryUnitOfWork (one all-or-nothing scope).
+
+The two classes belong together: a unit of work stages its changes in a private, empty
+InMemoryStorage and applies them to the shared one when its block exits normally.
+"""
+
+from dataclasses import dataclass, field
+from types import TracebackType
+from typing import Final, Self, override
+from uuid import UUID
+
+from banking.account import Account
+from banking.client import Client
+from banking.in_memory.account_repository import InMemoryAccountRepository
+from banking.in_memory.client_repository import InMemoryClientRepository
+from banking.in_memory.transaction_repository import InMemoryTransactionRepository
+from banking.repositories import AccountRepository, ClientRepository, TransactionRepository
+from banking.transaction import Transaction
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class InMemoryStorage:
+    """The committed data: what a database would hold. Lost on restart."""
+
+    # frozen=True stops rebinding (storage.clients = {}), not mutating the dicts: like Java's
+    # `private final Map<...>`, the reference is final, the map is not. apply() relies on that.
+    clients: dict[UUID, Client] = field(default_factory=dict)
+    accounts: dict[UUID, Account] = field(default_factory=dict)
+    transactions: dict[UUID, Transaction] = field(default_factory=dict)
+
+    def apply(self, changes: "InMemoryStorage") -> None:
+        """Copy every entry of ``changes`` into this storage.
+
+        Plain dict updates with no ``await`` and no validation: nothing can fail halfway, and no
+        other coroutine can run in between, so a commit is all or nothing.
+        """
+        self.clients.update(changes.clients)
+        self.accounts.update(changes.accounts)
+        self.transactions.update(changes.transactions)
+
+    @override
+    def __repr__(self) -> str:
+        # Counts, never contents: client names are personal data, and reprs end up in logs.
+        return (
+            f"InMemoryStorage(clients={len(self.clients)}, accounts={len(self.accounts)}, "
+            f"transactions={len(self.transactions)})"
+        )
+
+
+class InMemoryUnitOfWork:
+    """Unit of work over an InMemoryStorage: writes are staged and applied on normal exit.
+
+    Use one per operation, as ``async with InMemoryUnitOfWork(storage) as uow:``.
+    """
+
+    def __init__(self, storage: InMemoryStorage) -> None:
+        self._storage: Final = storage
+        # Set in __aenter__ and cleared in __aexit__ (not Final: Final can only be set once).
+        self._staging: InMemoryStorage | None = None
+        self._clients: InMemoryClientRepository | None = None
+        self._accounts: InMemoryAccountRepository | None = None
+        self._transactions: InMemoryTransactionRepository | None = None
+
+    # The properties return the Protocol types, not InMemoryClientRepository: each
+    # `return self._clients` is then where mypy checks that the class satisfies its Protocol.
+
+    @property
+    def clients(self) -> ClientRepository:
+        """The clients, as seen by this unit of work (its staged changes included).
+
+        Raises:
+            RuntimeError: If used outside an ``async with`` block.
+        """
+        if self._clients is None:
+            raise RuntimeError("Use the repositories inside 'async with uow:'")
+        return self._clients
+
+    @property
+    def accounts(self) -> AccountRepository:
+        """The accounts, as seen by this unit of work (its staged changes included).
+
+        Raises:
+            RuntimeError: If used outside an ``async with`` block.
+        """
+        if self._accounts is None:
+            raise RuntimeError("Use the repositories inside 'async with uow:'")
+        return self._accounts
+
+    @property
+    def transactions(self) -> TransactionRepository:
+        """The ledger, as seen by this unit of work (its staged entries included).
+
+        Raises:
+            RuntimeError: If used outside an ``async with`` block.
+        """
+        if self._transactions is None:
+            raise RuntimeError("Use the repositories inside 'async with uow:'")
+        return self._transactions
+
+    async def __aenter__(self) -> Self:
+        """Start the block with an empty staging area.
+
+        Raises:
+            RuntimeError: If this unit of work is already active.
+        """
+        if self._staging is not None:
+            # A shared instance would mix the staged changes of concurrent operations, and one
+            # operation's error would discard the other's work. Fail loudly instead.
+            raise RuntimeError("InMemoryUnitOfWork is already active; create one per operation")
+        # A second, empty InMemoryStorage: the repositories write here, apply() copies it over.
+        staging = InMemoryStorage()
+        self._staging = staging
+        self._clients = InMemoryClientRepository(
+            committed=self._storage.clients, staged=staging.clients
+        )
+        self._accounts = InMemoryAccountRepository(
+            committed=self._storage.accounts, staged=staging.accounts
+        )
+        self._transactions = InMemoryTransactionRepository(
+            committed=self._storage.transactions, staged=staging.transactions
+        )
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Commit the staged changes if the block exited normally, else discard them.
+
+        Any exception discards them, including ``asyncio.CancelledError`` (a ``BaseException``).
+        Returning None (never True) lets the exception propagate to the caller.
+        """
+        try:
+            # `is not None` only narrows the type for mypy: __aenter__ always sets the staging.
+            if exc_type is None and self._staging is not None:
+                self._storage.apply(self._staging)
+        finally:
+            # Discarding is just forgetting the staging area; the instance can be entered again.
+            self._staging = None
+            self._clients = None
+            self._accounts = None
+            self._transactions = None
+
+    # No __str__ on these infrastructure classes: they have no user-facing text, so str()
+    # falls back to __repr__.
+    @override
+    def __repr__(self) -> str:
+        return f"InMemoryUnitOfWork(active={self._staging is not None})"

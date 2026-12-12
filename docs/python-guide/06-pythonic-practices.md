@@ -245,6 +245,17 @@ def print_statement(fmt: StatementFormatter, txs: list[Transaction]) -> None:
     print(fmt.format(txs))           # mypy checks PlainTextFormatter fits
 ```
 
+The real Protocols in this repo are the storage interfaces in
+[`repositories.py`](../../src/banking/repositories.py) (`ClientRepository`, `AccountRepository`,
+`TransactionRepository`) and [`unit_of_work.py`](../../src/banking/unit_of_work.py). The
+`InMemory*` classes in [`in_memory/`](../../src/banking/in_memory/) satisfy them without
+inheriting from them, and SQLite versions can follow (CR 16) without `Bank` changing. Because
+there is no `implements`, mypy compares a class with a Protocol **where a concrete object is used
+as the Protocol type**, so you choose that place. Here it is the unit of work's properties:
+`InMemoryUnitOfWork.clients` is declared to return `ClientRepository` and returns an
+`InMemoryClientRepository`, so a mismatched method signature fails type-checking right there,
+next to the implementation.
+
 **DO** prefer `Protocol` for "anything with method X" contracts.
 **DO** use `abc.ABC` + `@abstractmethod` only when you want shared base behaviour *and* to
 force subclasses to implement something.
@@ -474,6 +485,8 @@ with open("statement.txt", "w", encoding="utf-8") as f:
 ```
 
 **DO** always use `with` for files, locks and connections.
+**DO** use `async with` for the async form, whose setup and teardown can `await`: the Unit of
+Work in this repo is one ([page 8, section 7](08-async.md#7-async-context-managers-and-iterators)).
 **DO** always pass `encoding="utf-8"` when opening text files.
 **DO** use `pathlib.Path` instead of string paths and `os.path`.
 

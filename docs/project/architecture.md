@@ -1,7 +1,7 @@
 # Architecture
 
-> **Status:** in progress. CR 01 (money and currencies), CR 02 (client) and CR 03 (accounts and
-> transactions) are implemented; the rest is planned.
+> **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
+> transactions) and CR 04 (repositories and unit of work) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -46,9 +46,14 @@ src/banking/
 ├── statement.py             # Statement read model                                    [sync]
 ├── user.py                  # User: login, password hash, role                        [sync]
 ├── audit.py                 # AuditEntry + AuditAction                                [sync]
-├── repositories.py          # async Protocols for all repositories                    [async]
-├── in_memory/               # in-memory repository implementations                    [async]
-├── unit_of_work.py          # all-or-nothing commit (async context manager)           [async]
+├── repositories.py          # async Protocols: ClientRepository, AccountRepository,
+│                            #   TransactionRepository (the ledger)                    [async]
+├── unit_of_work.py          # UnitOfWork Protocol + UnitOfWorkFactory alias           [async]
+├── in_memory/               # dict-backed implementations                             [async]
+│   ├── client_repository.py       # InMemoryClientRepository
+│   ├── account_repository.py      # InMemoryAccountRepository
+│   ├── transaction_repository.py  # InMemoryTransactionRepository
+│   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
 ├── bank.py                  # Bank: async service, per-account locks, clock           [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
     ├── main.py              # create_app() factory, lifespan, `app` for uvicorn
@@ -190,12 +195,49 @@ here. Its value in this project is learning the patterns in a codebase small eno
 ## Storage: repositories, ledger and Unit of Work
 
 - Repositories: clients, accounts, **transactions (the ledger)**, users, idempotency keys, audit log.
+  CR 04 adds the first three as async `Protocol`s in `repositories.py`, with dict-backed
+  implementations in `in_memory/`. Users, idempotency keys and audit come with CR 11 to 13.
 - The ledger is **append-only**: no updates or deletes, ever. Transactions are linked to accounts
   by ID, and are not an attribute of `Account`.
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
   block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
   ledger entries) **atomic**. In SQLite (CR 16) it becomes a real database transaction.
 - For now everything is in memory and lost on restart. SQLite comes last, as low priority.
+
+Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
+
+- **The unit of work owns the repositories.** Code reaches storage only as `uow.clients`,
+  `uow.accounts` and `uow.transactions`, inside an `async with uow:` block; outside a block the
+  properties raise `RuntimeError`. So no write can bypass a unit of work.
+- **One unit of work per operation.** `Bank` (CR 05) receives a `UnitOfWorkFactory`
+  (`Callable[[], UnitOfWork]`) and a clock, and calls `async with self._new_uow() as uow:` in every
+  method. A shared instance would mix concurrent operations' staged changes, so entering an active
+  unit of work raises `RuntimeError`. The composition root builds storage once:
+  `storage = InMemoryStorage()` and `new_uow=lambda: InMemoryUnitOfWork(storage)`.
+- **Copies:** `Client` and `Account` are stored as a `copy.deepcopy` (on `add` and `update`) and
+  returned as a fresh one (on `get` and the list methods). Changing a loaded object changes
+  nothing until `update()` is called and the block commits. `Transaction` is frozen and is not
+  copied. Entities keep identity equality, so tests compare `id` and fields, not `==`.
+- **Staging with read-your-writes:** each block stages its writes in a private, empty
+  `InMemoryStorage`. The repositories read through `collections.ChainMap(staged, committed)`, so a
+  block sees its own staged changes, and other blocks see committed data only.
+- **Commit on normal exit, discard on any exception** (including `asyncio.CancelledError`).
+  `__aexit__` returns `None`, so the exception propagates. The commit is three `dict.update` calls
+  with no `await` and no validation (every check ran when the change was staged), so it can't
+  fail halfway and no other task can see it half-applied.
+- **`add` / `update` / `append`, no deletes.** `add` and `append` of an existing ID raise
+  `ValueError`; `update` of an unknown ID raises `ClientNotFoundError` / `AccountNotFoundError`, as
+  does `get`. Writes check the argument type (`TypeError`). Listing an unknown client's accounts
+  gives an empty list: the repository doesn't check references, `Bank` does.
+- **Ledger queries:** `list_by_account(account_id, *, start=None, end=None)` returns oldest first
+  (equal timestamps keep append order) within the half-open range `[start, end)`. Bounds must be
+  timezone-aware `datetime`s in any zone (`TypeError` / `ValueError` otherwise), and `start > end`
+  raises `ValueError`.
+- **Last commit wins.** The unit of work doesn't detect two blocks updating the same account;
+  CR 06's per-account lock prevents that lost update, and must enclose the whole block, including
+  its exit.
+- `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
+  names are personal data).
 
 ## Concurrency
 
@@ -323,6 +365,8 @@ a separate Django project) is also out of scope for now.
 | Separate append-only ledger | Auditing; statements filter by date; transfers write to one place. |
 | Double-entry transfers with `transfer_id` | Each account's history stays complete on its own. |
 | Unit of Work | Atomic (all-or-nothing) transfers; maps onto DB transactions later. |
+| UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; maps onto a DB session (CR 16). |
+| Copies + per-UoW staging area | Uncommitted changes can't leak through shared objects or shared storage; read-your-writes inside a block. |
 | Balance as a read-only property | Every balance change goes through validated methods and creates a transaction. |
 | Custom exceptions, all in `exceptions.py` | Callers can react to specific errors; the hierarchy reads as one unit. |
 | "One class per file" read as "modular" | One main class per module; small related classes (exceptions, enums, schemas) grouped. |

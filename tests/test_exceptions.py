@@ -7,7 +7,9 @@ import pytest
 
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotFoundError,
     BankingError,
+    ClientNotFoundError,
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
@@ -24,6 +26,8 @@ from banking.money import Currency, Money
         InvalidClientNameError,
         InsufficientFundsError,
         AccountClosedError,
+        ClientNotFoundError,
+        AccountNotFoundError,
     ],
     ids=[
         "invalid_amount",
@@ -31,6 +35,8 @@ from banking.money import Currency, Money
         "invalid_client_name",
         "insufficient_funds",
         "account_closed",
+        "client_not_found",
+        "account_not_found",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -77,4 +83,22 @@ def test_account_closed_error_message_names_account_id() -> None:
     error = AccountClosedError(account_id)
 
     assert str(error) == f"Account {account_id} is closed"
+    assert error.account_id == account_id
+
+
+def test_client_not_found_error_message_names_client_id() -> None:
+    client_id = uuid4()
+
+    error = ClientNotFoundError(client_id)
+
+    assert str(error) == f"Client {client_id} not found"
+    assert error.client_id == client_id
+
+
+def test_account_not_found_error_message_names_account_id() -> None:
+    account_id = uuid4()
+
+    error = AccountNotFoundError(account_id)
+
+    assert str(error) == f"Account {account_id} not found"
     assert error.account_id == account_id
