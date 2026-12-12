@@ -49,7 +49,10 @@ dependencies = ["fastapi[standard]>=0.168"]
 
 - `name` is the *distribution* name (what you would `pip install`). It may differ from the
   *import* name (`banking`).
-- `version` follows [semantic versioning](https://semver.org/): MAJOR.MINOR.PATCH.
+- `version` follows [semantic versioning](https://semver.org/): MAJOR.MINOR.PATCH. In this repo
+  release-please bumps it; nobody edits it by hand. The code reads it back with
+  `importlib.metadata.version("simple-banking-system")` (see `src/banking/__init__.py`), so the
+  version lives in exactly one place.
 - `requires-python` stops pip from installing on a Python that is too old.
 - `dependencies` lists packages needed at **runtime**. The only one is FastAPI, which serves
   the HTTP API. `[standard]` is an *extra* of FastAPI that also pulls in the Uvicorn server and

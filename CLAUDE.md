@@ -29,8 +29,12 @@ src/banking/         # the Python package (the actual implementation)
 src/banking/api/     # FastAPI HTTP layer (routes, Pydantic schemas)
 tests/               # pytest test suite, mirrors src/banking/
 pyproject.toml       # project metadata + tool config (pytest, coverage, ruff, mypy)
-.github/workflows/   # CI (ci.yml) and security: pip-audit + gitleaks (security.yml)
+.github/workflows/   # CI (ci.yml), security: pip-audit + gitleaks (security.yml),
+                     #   PR-title check (pr-title.yml), releases (release-please.yml),
+                     #   1.0.0 release guard (release-guard.yml)
+scripts/             # repo tooling run by CI (release_guard.py), not part of the package
 .pre-commit-config.yaml, .gitleaks.toml  # secret-scanning git hook and its rules
+release-please-config.json, .release-please-manifest.json  # release automation (CHANGELOG.md, version)
 ```
 
 AI tooling (`CLAUDE.md`, `.claude/`) is kept separate from the implementation
@@ -154,6 +158,19 @@ Read it before writing tests.** Key points:
 ## Git
 
 - Do not commit or push without the owner's explicit approval.
+- **Conventional Commits** for every commit message and PR title
+  ([spec](https://www.conventionalcommits.org/en/v1.0.0/)): `<type>[optional scope][!]: <description>`,
+  lower-case imperative description, no trailing period, e.g. `feat: add client management (CR-001)`.
+  Types: `feat` (new behaviour), `fix` (bug fix), `perf`, `refactor`, `docs`, `test`, `build`, `ci`,
+  `chore`, `style`, `revert`. Breaking change: `!` after the type and a `BREAKING CHANGE:` footer.
+  release-please reads these to choose the next version and write `CHANGELOG.md`, so the type must
+  be accurate. Never edit `CHANGELOG.md` or the version in `pyproject.toml` by hand.
+- **Hard rule: no 1.0.0 before every v1.0.0 CR is Done.** Until then the version stays 0.x. Never
+  add a `Release-As:` footer of 1.0.0 or above, a `release-as` entry in `release-please-config.json`,
+  or a 1.x version in `.release-please-manifest.json` or `pyproject.toml`, and never set
+  `bump-minor-pre-major` to `false`. Never change `V1_CR_COUNT` in `scripts/release_guard.py` to
+  make the guard pass; only the owner changes it (for example when a CR is dropped). The release
+  guard workflow enforces this on every PR and before every release.
 - **Branch per feature.** Each CR is implemented on its own branch `feature/NNN-slug`, created
   from an up-to-date `main` before any change. Never commit feature work directly to `main`.
   Features reach `main` only through a pull request that the owner opens and merges after CI

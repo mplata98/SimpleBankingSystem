@@ -48,7 +48,7 @@ How this system is specified, designed and developed.
 
 - [Requirements](docs/project/requirements.md): user story and acceptance criteria
 - [Architecture](docs/project/architecture.md): modules, async layers, API design, key decisions
-- [Development](docs/project/development.md): setup, commands, CI and dependency security
+- [Development](docs/project/development.md): setup, commands, CI, security, commit messages and releases
 - [CR inbox](docs/project/inbox/README.md): drop new change requests here
 - [Feature backlog](docs/project/features/README.md): how each feature was requested, planned and built
 
@@ -91,8 +91,10 @@ How this repo is set up to work with Claude Code, based only on what we actually
 | `docs/project/` | Requirements and technical documentation for this project |
 | `docs/claude-guide/` | How this repo uses Claude Code: agents, skills, workflow |
 | `docs/python-guide/` | A guide for new Python developers, using this repo as the example |
-| `.github/workflows/` | GitHub Actions: CI (lint, types, tests + coverage) and security (dependency audit, secret scan) |
+| `.github/workflows/` | GitHub Actions: CI (lint, types, tests + coverage), security (dependency audit, secret scan), PR-title check, 1.0.0 release guard, releases |
+| `scripts/` | Repo tooling run by CI (`release_guard.py`), not part of the package |
 | `.pre-commit-config.yaml`, `.gitleaks.toml` | Git hook that blocks commits containing secrets or private info, and its rules |
+| `release-please-config.json`, `.release-please-manifest.json` | Release automation: version bumps, `CHANGELOG.md` and GitHub Releases from Conventional Commits |
 | `pyproject.toml` | Project metadata and tool configuration (pytest, ruff, mypy) |
 | `CLAUDE.md` | Instructions Claude Code reads automatically in this repo |
 | `.claude/` | Claude Code settings, subagents (architect, reviewer, developer, scribe) and the `/implement-cr` workflow command |

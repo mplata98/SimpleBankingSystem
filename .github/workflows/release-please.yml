@@ -1,0 +1,35 @@
+# Release automation with release-please (https://github.com/googleapis/release-please).
+# On every push to main it keeps one open "Release PR" that collects the changes merged since
+# the last release: it bumps the version in pyproject.toml and writes CHANGELOG.md from the
+# Conventional Commit messages. Merging that PR tags the release (vX.Y.Z) and creates a
+# GitHub Release. Config: release-please-config.json and .release-please-manifest.json.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write       # create tags, releases and the release branch
+  issues: write         # labels used to track release PRs
+  pull-requests: write  # open and update the Release PR
+
+jobs:
+  release-please:
+    name: Release PR / release
+    runs-on: ubuntu-latest
+    steps:
+      # Guard first: if anything asks for 1.0.0 before all v1.0.0 CRs are done, the job stops
+      # here and release-please never opens a 1.0.0 Release PR or tags v1.0.0.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # full history and tags: the guard reads commits since the last release
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Check release guard
+        run: python scripts/release_guard.py
+      - uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

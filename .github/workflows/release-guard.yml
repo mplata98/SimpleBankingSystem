@@ -1,0 +1,32 @@
+# Blocks version 1.0.0 until every v1.0.0 CR is done (scripts/release_guard.py).
+# Fails a pull request that asks for 1.0.0 or above too early: a "Release-As: 1.x" line in the
+# PR title, description or commits, a "release-as" entry in release-please-config.json, or a
+# hand-edited version. release-please.yml runs the same script before it releases anything.
+name: Release guard
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  release-guard:
+    name: No 1.0.0 before all v1.0.0 CRs are done
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # full history and tags: the script reads commits since the last release
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Check release guard
+        env:
+          # Passed as environment variables, never pasted into the script, so text in a PR
+          # can't run as shell code.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python scripts/release_guard.py
