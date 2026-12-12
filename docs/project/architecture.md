@@ -1,9 +1,10 @@
 # Architecture
 
-> **Status:** planned. The banking logic is not implemented yet. This page describes the design
-> agreed in the owner's design session of 2026-12-12, based on [requirements.md](requirements.md).
-> It is built step by step by the change requests in the [inbox](inbox/README.md) and will be
-> updated as the code is written.
+> **Status:** in progress. CR 01 (money and currencies) is implemented; the rest is planned.
+> This page describes the design agreed in the owner's design session of 2026-12-12, based on
+> [requirements.md](requirements.md). It is built step by step by the change requests in the
+> [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
+> feature backlog, [features/README.md](features/README.md).
 
 ## Scope in one paragraph
 
@@ -70,7 +71,20 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
 - **IDs** are `uuid4`, generated when the object is created. There is no class-level counter (hidden global state).
 - **Money** is a frozen `Money(amount: Decimal, currency: Currency)`. All three currencies use 2
   decimal places. Amounts with more decimals are rejected, never rounded. `float` is never accepted.
-  Mixing currencies raises `CurrencyMismatchError`. There is no currency exchange.
+  Mixing currencies raises `CurrencyMismatchError`. There is no currency exchange. Details
+  (implemented in `money.py`, CR 01):
+  - **Construction** accepts only a `Decimal` amount and a `Currency`; anything else (a `float`,
+    `int`, `str`, or a plain `"USD"` string as currency) raises `TypeError`, because it is a
+    programming error. Text from users goes through `Money.parse("10.50", Currency.USD)`, which
+    raises `InvalidAmountError` for text that is not a number.
+  - **Decimal places** are checked on the `Decimal` exponent: anything finer than `0.01` is rejected,
+    so `Decimal("10.500")` is rejected even though its value fits in 2 places. `NaN` and `Infinity`
+    are rejected too. The amount is stored exactly as given; `__str__` pads it (`10.50 USD`).
+  - **Comparisons:** `+`, `-`, `<`, `<=`, `>`, `>=` raise `CurrencyMismatchError` across currencies.
+    `==` does not raise: 10 USD and 10 EUR are simply not equal, so `Money` stays usable in sets,
+    dicts and `in` checks.
+  - **Zero and negative** amounts are valid `Money` (balances, differences). Operations check
+    "must be positive" with the `require_positive(money)` guard, which raises `InvalidAmountError`.
 - **Client:** the name must be non-empty after stripping, max 100 characters, and duplicates are
   allowed. An admin can rename a client.
 - **Account:** one currency. A client may have several accounts, including several in the same
