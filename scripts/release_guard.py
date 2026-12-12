@@ -24,8 +24,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # Number of CRs that make up version 1.0.0 (the "Planned CRs for version 1.0.0" table in
-# docs/project/inbox/README.md). Change it only on purpose, for example when a CR is dropped.
-V1_CR_COUNT = 16
+# docs/project/inbox/README.md). Change it only on purpose, for example when a CR is dropped
+# (the owner dropped CR 16 SQLite persistence on 2026-12-13: 16 -> 15).
+V1_CR_COUNT = 15
 
 INBOX = ROOT / "docs" / "project" / "inbox"
 BACKLOG = ROOT / "docs" / "project" / "features" / "README.md"

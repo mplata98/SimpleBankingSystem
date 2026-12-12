@@ -101,7 +101,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   allowed. An admin can rename a client. Details (implemented in `client.py`, CR 02):
   - **`Client` is a plain class, not a dataclass:** it is an *entity* (identity matters), not a value
     object like `Money`. `==` and `hash` are inherited from `object`, so two clients are equal only
-    if they are the same object. ID-based equality can come with SQLite (CR 16), if needed.
+    if they are the same object. ID-based equality can come with a database adapter later, if one is ever added.
   - **`id`** is a plain attribute annotated `Final[UUID]`, set to `uuid4()` in `__init__`. mypy
     rejects any reassignment; there is no runtime enforcement.
   - **`name`** is a read-only `@property` backed by `_name`, and changes only through `rename()`
@@ -165,7 +165,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
 - **Time** comes from an injectable `clock: Callable[[], datetime]` (the `Clock` type alias in
   `transaction.py`), so tests use a fixed time. The clock is **passed to each operation**
   (`clock=`, default `utc_now`), not stored on the account: repositories copy accounts (CR 04) and
-  SQLite rebuilds them (CR 16), and neither should carry a function. The `Bank` (CR 05) owns one
+  a database adapter would rebuild them, and neither should carry a function. The `Bank` (CR 05) owns one
   clock and passes it to every call.
 
 ## Sync core, async shell
@@ -176,7 +176,8 @@ The project uses **async on purpose, as a teaching example** (owner's decision, 
 - **Domain classes are synchronous:** `Money`, `Client`, `Account`, `Transaction`, `Statement` and the
   exceptions only do validation and arithmetic. There is nothing to wait for, so they stay plain and easy to test.
 - **The storage and service layers are async:** each repository is an async `Protocol`, with
-  in-memory implementations first and SQLite later (CR 16), without changing `Bank`.
+  in-memory implementations. A database adapter could be added later without changing `Bank`
+  (not part of version 1.0.0).
 - **`Bank` is the async service** that callers use. It loads objects from the repositories, calls
   the synchronous domain methods, and saves the results through a Unit of Work.
 - The HTTP entry point is FastAPI, served by Uvicorn, which runs the event loop. A CLI or demo
@@ -201,8 +202,9 @@ here. Its value in this project is learning the patterns in a codebase small eno
   by ID, and are not an attribute of `Account`.
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
   block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
-  ledger entries) **atomic**. In SQLite (CR 16) it becomes a real database transaction.
-- For now everything is in memory and lost on restart. SQLite comes last, as low priority.
+  ledger entries) **atomic**. With a database it would map onto a real database transaction.
+- Everything is in memory and lost on restart. Persistence (the SQLite CR 16) was **dropped from
+  version 1.0.0** by the owner on 2026-12-13: the app is feature complete without a database.
 
 Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
 
@@ -343,13 +345,14 @@ BankingError
 
 ## Roadmap
 
-**Version 1.0.0** is defined as these 16 change requests in the [inbox](inbox/README.md), in dependency order: 01 Money and
+**Version 1.0.0** is defined as these 15 change requests in the [inbox](inbox/README.md), in dependency order: 01 Money and
 currencies, 02 Client, 03 Accounts and transactions, 04 Repositories and Unit of Work, 05 Bank:
 clients and accounts, 06 Deposits and withdrawals, 07 Transfers, 08 Statements and reports,
 09 API foundation, 10 API: money and statements, 11 Authentication and roles, 12 Idempotency
-keys, 13 Admin audit log, 14 Closing accounts and clients, 15 Hard close, 16 SQLite persistence.
+keys, 13 Admin audit log, 14 Closing accounts and clients, 15 Hard close. CR 16 SQLite persistence was dropped on
+2026-12-13 (owner's decision; record in [features/016-sqlite-persistence](features/016-sqlite-persistence/notes.md)).
 
-**Later list (no CR yet):** transfer reversal by an admin (a new pair of entries, never edits),
+**Later list (no CR yet):** SQLite persistence (dropped from 1.0.0), transfer reversal by an admin (a new pair of entries, never edits),
 automatic hard close after a retention period, multiple server instances. A UI (static frontend or
 a separate Django project) is also out of scope for now.
 
@@ -365,7 +368,7 @@ a separate Django project) is also out of scope for now.
 | Separate append-only ledger | Auditing; statements filter by date; transfers write to one place. |
 | Double-entry transfers with `transfer_id` | Each account's history stays complete on its own. |
 | Unit of Work | Atomic (all-or-nothing) transfers; maps onto DB transactions later. |
-| UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; maps onto a DB session (CR 16). |
+| UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; would map onto a DB session if a database is added later. |
 | Copies + per-UoW staging area | Uncommitted changes can't leak through shared objects or shared storage; read-your-writes inside a block. |
 | Balance as a read-only property | Every balance change goes through validated methods and creates a transaction. |
 | Custom exceptions, all in `exceptions.py` | Callers can react to specific errors; the hierarchy reads as one unit. |

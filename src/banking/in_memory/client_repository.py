@@ -22,7 +22,7 @@ class InMemoryClientRepository:
         self._view: Final = ChainMap(staged, committed)
 
     # The methods are async without awaiting anything: they implement an async interface, so a
-    # database-backed repository (CR 16) can be swapped in without changing any caller.
+    # database-backed repository could be swapped in without changing any caller.
 
     async def add(self, client: Client) -> None:
         """Stage a new client.
