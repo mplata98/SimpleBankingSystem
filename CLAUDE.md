@@ -118,9 +118,11 @@ The project uses async **deliberately, as a teaching example**. The standard is
 [docs/python-guide/08-async.md](docs/python-guide/08-async.md); the design is in
 [docs/project/architecture.md](docs/project/architecture.md). Key points:
 
-- Sync core, async shell: `Client`, `Transaction` and exceptions are synchronous; the
-  `ClientRepository` Protocol, its implementations and the `Bank` service are async.
-- Guard read-check-write sequences with a per-client `asyncio.Lock`.
+- Sync core, async shell: `Money`, `Client`, `Account`, `Transaction` and exceptions are
+  synchronous; the repository Protocols, their implementations, the Unit of Work and the `Bank`
+  service are async.
+- Guard read-check-write sequences with a per-account `asyncio.Lock`; a transfer takes both
+  accounts' locks in sorted ID order.
 - No blocking calls in `async def`; `asyncio.run()` only at the program entry point.
 - Async tests use pytest-asyncio in auto mode (no `@pytest.mark.asyncio` needed).
 
