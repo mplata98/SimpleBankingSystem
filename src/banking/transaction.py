@@ -1,0 +1,98 @@
+"""Transaction: the immutable record of one balance change, and the clock it is stamped with."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Final, override
+from uuid import UUID, uuid4
+
+from banking.money import Money
+
+# A type alias (PEP 695). In Java this would be a Clock interface; in Python any function that
+# takes no arguments and returns a datetime will do, so tests can pass a fixed-time function.
+type Clock = Callable[[], datetime]
+"""A function returning the current time; injected so tests can use a fixed time."""
+
+SYSTEM_USER_ID: Final = UUID(int=0)
+"""performed_by for operations until authentication exists (CR 11): the nil UUID."""
+
+
+def utc_now() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime (the default clock)."""
+    return datetime.now(UTC)
+
+
+class TransactionType(StrEnum):
+    """What kind of balance change a transaction records."""
+
+    DEPOSIT = "DEPOSIT"
+    WITHDRAWAL = "WITHDRAWAL"
+    TRANSFER_IN = "TRANSFER_IN"  # CR 07
+    TRANSFER_OUT = "TRANSFER_OUT"  # CR 07
+    CLOSING_PAYOUT = "CLOSING_PAYOUT"  # CR 14
+
+
+_CREDIT_TYPES: Final = frozenset({TransactionType.DEPOSIT, TransactionType.TRANSFER_IN})
+"""Types that add money to the balance; every other type takes money out."""
+
+
+# frozen: immutable, with value equality and a hash. slots: fixed attribute set, less memory.
+# kw_only: with 11 fields, several of the same type, every caller must name each argument
+# (Python's built-in answer to the Java builder pattern).
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Transaction:
+    """An immutable record of one balance change on one account (a ledger entry).
+
+    Raises (on construction):
+        ValueError: If timestamp's tzinfo is not datetime.UTC (naive, another zone, or a
+            zero-offset zone other than UTC, such as GMT or Europe/London in winter).
+    """
+
+    account_id: UUID
+    client_id: UUID
+    client_name: str  # snapshot at this moment; kept after a rename
+    type: TransactionType
+    amount: Money  # always positive; the type gives the direction
+    # No default on purpose: default_factory=datetime.now would hide the clock from tests.
+    timestamp: datetime  # timezone-aware UTC, from the injected clock
+    balance_after: Money
+    performed_by: UUID  # user ID; SYSTEM_USER_ID until CR 11
+    id: UUID = field(default_factory=uuid4)
+    transfer_id: UUID | None = None  # CR 07
+    title: str | None = None  # CR 07
+
+    def __post_init__(self) -> None:
+        """Check the timestamp, the one field that comes from injected code (the clock)."""
+        # `is UTC`, not "offset is zero": Europe/London has offset 0 only in winter.
+        # A naive datetime has tzinfo None, so this rejects it too.
+        if self.timestamp.tzinfo is not UTC:
+            raise ValueError(
+                f"Transaction timestamp must be timezone-aware UTC, got {self.timestamp!r}"
+            )
+
+    @property
+    def signed_amount(self) -> Money:
+        """The amount as a balance change: positive for credits, negative for debits."""
+        if self.type in _CREDIT_TYPES:
+            return self.amount
+        # copy_negate() only flips the sign, so it is always exact; unary minus would round to
+        # the context precision first, like abs() vs copy_abs() in Money.
+        return Money(self.amount.amount.copy_negate(), self.amount.currency)
+
+    # __repr__ is the dataclass-generated one: every field with its name, unambiguous.
+
+    @override
+    def __str__(self) -> str:
+        """Return a statement-like line: time, type, amount, balance after, client name, title.
+
+        Example: ``2026-01-15 09:30:00 UTC DEPOSIT 100.00 USD, balance 100.00 USD (Ann Smith)``.
+        """
+        # The literal "UTC" is truthful because __post_init__ guarantees the zone.
+        text = (
+            f"{self.timestamp:%Y-%m-%d %H:%M:%S} UTC {self.type} {self.amount}, "
+            f"balance {self.balance_after} ({self.client_name})"
+        )
+        if self.title is not None:
+            text += f": {self.title}"
+        return text

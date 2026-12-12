@@ -63,13 +63,16 @@ fixtures do setup.
 ```python
 def test_deposit_increases_balance() -> None:
     # Arrange
-    client = Client(name="Ann")
+    client = Client("Ann Smith")
+    account = Account(client.id, Currency.USD)
 
     # Act
-    client.deposit(Decimal("50.00"))
+    account.deposit(
+        Money(Decimal("50.00"), Currency.USD), client=client, performed_by=SYSTEM_USER_ID
+    )
 
     # Assert
-    assert client.balance == Decimal("50.00")
+    assert account.balance == Money(Decimal("50.00"), Currency.USD)
 ```
 
 **DO** keep one behaviour per test. Several `assert` lines are fine if they check the same
@@ -86,30 +89,44 @@ A fixture is a function that provides a ready-made object. pytest injects it by 
 **parameter name**.
 
 ```python
-# tests/conftest.py
+# tests/test_account.py  (fixtures used only by this file live in it)
 import pytest
-from decimal import Decimal
-from banking import Bank, Client, InMemoryClientRepository
+
+from banking import Account, Client, Currency, Money
+from banking.transaction import SYSTEM_USER_ID
 
 @pytest.fixture
 def client() -> Client:
-    """A client with a known starting balance."""
-    return Client(name="Ann", initial_balance=Decimal("100.00"))
+    return Client("Ann Smith")
 
 @pytest.fixture
-def bank() -> Bank:
-    return Bank(InMemoryClientRepository())
+def account(client: Client) -> Account:
+    """An open USD account of ``client`` holding 100.00 USD."""
+    return Account.open(
+        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+    )[0]
+
+def test_deposit_increases_balance(account: Account, client: Client) -> None:
+    account.deposit(usd("50.25"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+
+    assert account.balance == usd("150.25")
 ```
 
+The `account` fixture asks for the `client` fixture by naming it as a parameter, and the test gets
+the **same** `client` object, so it can pass the account's owner to `deposit`. `usd("100.00")` is
+a one-line helper in the test file that builds `Money(Decimal("100.00"), Currency.USD)`;
+`fixed_clock` is explained in section 7.
+
 ```python
-# tests/test_client.py  (sync domain class: plain test)
-def test_deposit_increases_balance(client: Client) -> None:
-    client.deposit(Decimal("50.00"))
-    assert client.balance == Decimal("150.00")
+# tests/conftest.py  (illustrative: `Bank` arrives in CR 05)
+@pytest.fixture
+def bank() -> Bank:
+    return Bank(...)  # repositories, unit of work and clock, as CR 05's plan settles them
 
 # tests/test_bank.py  (async service: async test, see section 10)
-async def test_get_client_returns_added_client(bank: Bank) -> None:
-    client = await bank.add_client("Ann", Decimal("100.00"))
+async def test_get_client_returns_created_client(bank: Bank) -> None:
+    client = await bank.create_client("Ann Smith")
+
     assert await bank.get_client(client.id) is client
 ```
 
@@ -129,21 +146,30 @@ between tests.
 The requirements demand clear errors, so error paths need as many tests as happy paths.
 
 ```python
-def test_withdraw_more_than_balance_raises(client: Client) -> None:
-    with pytest.raises(InsufficientFundsError, match="balance is only 100.00"):
-        client.withdraw(Decimal("150.00"))
+def test_withdraw_more_than_balance_raises_insufficient_funds(
+    account: Account, client: Client
+) -> None:
+    with pytest.raises(
+        InsufficientFundsError,
+        match=re.escape("Insufficient funds: requested 100.01 USD, balance is 100.00 USD"),
+    ):
+        account.withdraw(usd("100.01"), client=client, performed_by=SYSTEM_USER_ID)
 
-def test_failed_withdrawal_leaves_balance_unchanged(client: Client) -> None:
+def test_failed_withdrawal_leaves_balance_unchanged(account: Account, client: Client) -> None:
     with pytest.raises(InsufficientFundsError):
-        client.withdraw(Decimal("150.00"))
+        account.withdraw(usd("500.00"), client=client, performed_by=SYSTEM_USER_ID)
 
-    assert client.balance == Decimal("100.00")
-    assert client.transactions == []
+    assert account.balance == usd("100.00")
 ```
+
+`match=` is a regular expression, so `.` matches any character: wrap literal text in
+`re.escape(...)`. The "no side effects" check reads only the balance, because an `Account` keeps
+no history (the ledger does, from CR 04); the returned transaction is never created when the
+operation fails.
 
 **DO** raise the most specific exception type; `pytest.raises(Exception)` passes on any bug.
 **DO** use `match=` (a regex) to check the message when the message matters to users.
-**DO** check that a failed operation left **no side effects** (balance, history).
+**DO** check that a failed operation left **no side effects** (balance, stored records).
 **DO** put only the failing call inside the `with` block.
 
 ---
@@ -152,13 +178,30 @@ def test_failed_withdrawal_leaves_balance_unchanged(client: Client) -> None:
 
 ```python
 @pytest.mark.parametrize(
-    "amount",
-    [Decimal("0"), Decimal("-0.01"), Decimal("-100")],
-    ids=["zero", "tiny-negative", "large-negative"],
+    "amount", ["0", "-0.01", "-100"], ids=["zero", "tiny-negative", "large-negative"]
 )
-def test_deposit_non_positive_amount_raises(client: Client, amount: Decimal) -> None:
-    with pytest.raises(InvalidAmountError):
-        client.deposit(amount)
+def test_deposit_non_positive_amount_raises_invalid_amount(
+    account: Account, client: Client, amount: str
+) -> None:
+    with pytest.raises(InvalidAmountError, match=re.escape("must be positive")):
+        account.deposit(usd(amount), client=client, performed_by=SYSTEM_USER_ID)
+```
+
+You can also parametrize over **functions**. `tests/test_account.py` runs each validation test
+for both operations by passing the unbound methods: `Account.deposit(account, money, ...)` is the
+same call as `account.deposit(money, ...)`.
+
+```python
+@pytest.mark.parametrize(
+    "operation", [Account.deposit, Account.withdraw], ids=["deposit", "withdraw"]
+)
+def test_operation_on_closed_account_raises_account_closed(
+    account: Account, client: Client, operation: Callable[..., Transaction]
+) -> None:
+    account.status = AccountStatus.CLOSED
+
+    with pytest.raises(AccountClosedError):
+        operation(account, usd("10.00"), client=client, performed_by=SYSTEM_USER_ID)
 ```
 
 **DO** parametrize when several inputs should produce the same kind of outcome.
@@ -173,7 +216,32 @@ def test_deposit_non_positive_amount_raises(client: Client, amount: Decimal) -> 
 fast and deterministic; use the real ones.
 **DO** fake only things that are slow, external or non-deterministic: files, network, the clock.
 
-Time is the one you'll hit here, since transactions record a timestamp:
+Time is the one you'll hit here, since transactions record a timestamp. The best fix is to
+**pass the clock in**. `Account.deposit` and `Account.withdraw` take a
+keyword-only `clock: Clock = utc_now` parameter, where `Clock` is `Callable[[], datetime]`: any
+function with no arguments that returns a `datetime`. Production code uses the default (or, from
+CR 05, the `Bank`'s clock); tests pass a function that always returns the same time:
+
+```python
+# tests/test_account.py
+FIXED_TIME = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
+
+def fixed_clock() -> datetime:
+    return FIXED_TIME
+
+def test_deposit_returns_deposit_transaction(account: Account, client: Client) -> None:
+    tx = account.deposit(
+        usd("50.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+    )
+
+    assert tx.timestamp == FIXED_TIME
+```
+
+A one-off clock can be a lambda: `clock=lambda: FIXED_TIME`. No mocking library and no patching
+of `datetime` are involved; in Java you would implement `java.time.Clock`, here a function is
+enough.
+
+When a test uses the **default** clock, don't compare with the current time:
 
 ```python
 # DON'T: flaky, depends on when the test runs
@@ -181,13 +249,14 @@ assert tx.timestamp == datetime.now(UTC)
 
 # DO: check the property you actually care about
 before = datetime.now(UTC)
-tx = client.deposit(Decimal("10"))
-assert before <= tx.timestamp <= datetime.now(UTC)
+tx = account.deposit(usd("1.00"), client=client, performed_by=SYSTEM_USER_ID)
+after = datetime.now(UTC)
+assert before <= tx.timestamp <= after
+assert tx.timestamp.tzinfo is UTC
 ```
 
-If code needs a controllable clock, prefer **passing it in** (a `now: Callable[[], datetime]`
-parameter with a default) over patching. When patching is unavoidable, use pytest's built-in
-`monkeypatch` fixture rather than `unittest.mock.patch` decorators.
+When patching is truly unavoidable, use pytest's built-in `monkeypatch` fixture rather than
+`unittest.mock.patch` decorators.
 
 For files, use the built-in `tmp_path` fixture, which gives each test a fresh temporary folder.
 
@@ -230,13 +299,15 @@ The service and repository layers are async (see [page 8](08-async.md)). pytest-
 in auto mode, so async tests and fixtures are written like normal ones, just with `async def`:
 
 ```python
-async def test_open_account_registers_client(bank: Bank) -> None:
-    client = await bank.add_client("Ann", Decimal("100"))
+# illustrative: `Bank` arrives in CR 05
+async def test_create_client_registers_client(bank: Bank) -> None:
+    client = await bank.create_client("Ann Smith")
 
     assert await bank.get_client(client.id) is client
 ```
 
-**DO** keep domain-class tests (`Client`, `Transaction`) synchronous; they have nothing to await.
+**DO** keep domain-class tests (`Client`, `Account`, `Transaction`) synchronous; they have nothing
+to await.
 **DO** test concurrency explicitly, e.g. two simultaneous withdrawals with `asyncio.gather`.
 **DON'T** add `@pytest.mark.asyncio` (auto mode makes it redundant) or manage event loops yourself.
 

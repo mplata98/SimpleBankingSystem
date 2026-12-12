@@ -6,14 +6,18 @@ The public classes and functions are re-exported here, so users can write
 
 from importlib.metadata import version
 
+from banking.account import Account, AccountStatus
 from banking.client import Client, ClientStatus
 from banking.exceptions import (
+    AccountClosedError,
     BankingError,
     CurrencyMismatchError,
+    InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
 )
 from banking.money import Currency, Money, require_positive
+from banking.transaction import Transaction, TransactionType
 
 # Single source of truth for the version is pyproject.toml (bumped by release-please);
 # read it from the installed package metadata instead of repeating it here.
@@ -21,14 +25,20 @@ __version__ = version("simple-banking-system")
 
 # The names that make up the package's public API (also what `from banking import *` imports).
 __all__ = [
+    "Account",
+    "AccountClosedError",
+    "AccountStatus",
     "BankingError",
     "Client",
     "ClientStatus",
     "Currency",
     "CurrencyMismatchError",
+    "InsufficientFundsError",
     "InvalidAmountError",
     "InvalidClientNameError",
     "Money",
+    "Transaction",
+    "TransactionType",
     "__version__",
     "require_positive",
 ]

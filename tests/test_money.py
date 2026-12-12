@@ -249,3 +249,36 @@ def test_parse_more_than_two_decimals_raises_invalid_amount() -> None:
 def test_parse_non_string_raises_type_error(value: object) -> None:
     with pytest.raises(TypeError, match="text"):
         Money.parse(value, Currency.USD)  # type: ignore[arg-type]  # runtime guard for untyped callers
+
+
+# ---------- Maximum amount ----------
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["999999999999999.99", "-999999999999999.99"],
+    ids=["positive_maximum", "negative_maximum"],
+)
+def test_money_at_maximum_amount_is_accepted(amount: str) -> None:
+    money = Money(Decimal(amount), Currency.USD)
+
+    assert money.amount == Decimal(amount)
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["1000000000000000.00", "-1000000000000000", "1E+1000000"],
+    ids=["one_cent_over", "negative_over", "huge_exponent"],
+)
+def test_money_above_maximum_amount_raises_invalid_amount(amount: str) -> None:
+    with pytest.raises(
+        InvalidAmountError, match=re.escape("exceeds the maximum of 999999999999999.99")
+    ):
+        Money(Decimal(amount), Currency.USD)
+
+
+def test_add_result_above_maximum_raises_invalid_amount() -> None:
+    with pytest.raises(
+        InvalidAmountError, match=re.escape("exceeds the maximum of 999999999999999.99")
+    ):
+        usd("999999999999999.99") + usd("0.01")

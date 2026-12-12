@@ -63,10 +63,10 @@ Key facts:
 ```python
 # DON'T: creates a coroutine and throws it away. Nothing happens.
 # Python warns "coroutine 'deposit' was never awaited"; mypy and ruff can catch it too.
-bank.deposit(client_id, amount)
+bank.deposit(account_id, money, performed_by)
 
-# DO
-await bank.deposit(client_id, amount)
+# DO  (`Bank.deposit` arrives in CR 06)
+await bank.deposit(account_id, money, performed_by)
 ```
 
 ---
@@ -151,23 +151,34 @@ current `await`) and the `async with` raises `TimeoutError`.
 "Single-threaded" doesn't mean "no race conditions". Any `await` is a point where another
 coroutine can run and change shared state:
 
+These examples are illustrative; `Bank.withdraw` arrives in CR 06.
+
 ```python
-# DON'T: check-then-act across an await
-async def withdraw(self, client_id: int, amount: Decimal) -> None:
-    client = await self._repo.get(client_id)
-    if client.balance < amount:
-        raise InsufficientFundsError(...)
-    await self._audit_log.write(...)      # <- another withdrawal can run here
-    client.withdraw(amount)               # balance may have changed: overdraft!
+# DON'T: read-check-write across awaits, without a lock
+async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
+    account = await self._accounts.get(account_id)       # each call loads its own copy
+    client = await self._clients.get(account.client_id)  # <- another withdrawal can run here
+    transaction = account.withdraw(
+        money, client=client, performed_by=performed_by, clock=self._clock
+    )                                                    # checked against a stale balance
+    await self._accounts.save(account)  # last save wins: 120.00 paid out, balance says 40.00
+    return transaction
 ```
+
+With 100.00 in the account, two concurrent withdrawals of 60.00 both pass the check against
+100.00 and both save 40.00. The balance never goes negative, but one withdrawal is silently
+overwritten: a **lost update**.
 
 ```python
 # DO: guard the whole read-check-write sequence with an asyncio.Lock
-async def withdraw(self, client_id: int, amount: Decimal) -> Transaction:
-    async with self._lock_for(client_id):
-        client = await self._repo.get(client_id)
-        transaction = client.withdraw(amount)   # domain method validates and raises
-        await self._repo.save(client)
+async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
+    async with self._lock_for(account_id):
+        account = await self._accounts.get(account_id)
+        client = await self._clients.get(account.client_id)
+        transaction = account.withdraw(   # domain method validates and raises
+            money, client=client, performed_by=performed_by, clock=self._clock
+        )
+        await self._accounts.save(account)
         return transaction
 ```
 
@@ -175,7 +186,7 @@ async def withdraw(self, client_id: int, amount: Decimal) -> Transaction:
   the entire loop).
 - **DO** keep critical sections short; don't do unrelated waiting while holding a lock.
 - Code *between* two awaits is atomic with respect to other coroutines. Pure synchronous
-  logic (like `Client.withdraw`) is therefore safe once you hold the lock.
+  logic (like `Account.withdraw`) is therefore safe once you hold the lock.
 
 ---
 
@@ -225,12 +236,12 @@ async def transaction_scope(repo: ClientRepository) -> AsyncIterator[None]:
         await repo.rollback()
         raise
 
-async def stream_transactions(client_id: int) -> AsyncIterator[Transaction]:
-    for tx in await repo.history(client_id):
+async def stream_transactions(account_id: UUID) -> AsyncIterator[Transaction]:
+    for tx in await ledger.history(account_id):
         yield tx                                # async generator
 
-async def print_statement(client_id: int) -> None:
-    async for tx in stream_transactions(client_id):
+async def print_statement(account_id: UUID) -> None:
+    async for tx in stream_transactions(account_id):
         print(tx)
 ```
 
@@ -240,7 +251,7 @@ async def print_statement(client_id: int) -> None:
 
 The **"functional core, async shell"** rule keeps async code simple and testable:
 
-- **Domain objects stay synchronous.** `Client.deposit()` only does arithmetic and validation;
+- **Domain objects stay synchronous.** `Account.deposit()` only does arithmetic and validation;
   there is nothing to wait for, so making it async adds noise and gains nothing.
 - **I/O-facing layers are async.** Repositories (storage), services that coordinate them,
   and the FastAPI routes (see [page 9](09-fastapi.md)). FastAPI runs the event loop for you
@@ -253,8 +264,8 @@ from typing import Protocol
 
 class ClientRepository(Protocol):
     async def add(self, client: Client) -> None: ...
-    async def get(self, client_id: int) -> Client: ...
-    async def remove(self, client_id: int) -> None: ...
+    async def get(self, client_id: UUID) -> Client: ...
+    async def remove(self, client_id: UUID) -> None: ...
     async def list_all(self) -> list[Client]: ...
 ```
 
@@ -279,31 +290,37 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 ```
 
+Illustrative until CR 05 (`Bank`, `create_client`, `open_account`) and CR 06 (`withdraw`):
+
 ```python
 import pytest
 
 @pytest.fixture
 async def bank() -> Bank:            # async fixtures work too
-    return Bank(InMemoryClientRepository())
+    return Bank(...)                 # repositories, unit of work and clock (CR 05)
 
 async def test_withdraw_more_than_balance_raises(bank: Bank) -> None:
-    client = await bank.add_client("Ann", Decimal("100"))
+    client = await bank.create_client("Ann Smith")
+    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
 
     with pytest.raises(InsufficientFundsError):
-        await bank.withdraw(client.id, Decimal("150"))
+        await bank.withdraw(account.id, usd("150.00"), SYSTEM_USER_ID)
 
 async def test_concurrent_withdrawals_cannot_overdraw(bank: Bank) -> None:
-    client = await bank.add_client("Ann", Decimal("100"))
+    client = await bank.create_client("Ann Smith")
+    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
 
     results = await asyncio.gather(
-        bank.withdraw(client.id, Decimal("60")),
-        bank.withdraw(client.id, Decimal("60")),
+        bank.withdraw(account.id, usd("60.00"), SYSTEM_USER_ID),
+        bank.withdraw(account.id, usd("60.00"), SYSTEM_USER_ID),
         return_exceptions=True,
     )
 
     assert sum(isinstance(r, InsufficientFundsError) for r in results) == 1
-    assert (await bank.get_client(client.id)).balance == Decimal("40")
+    assert (await bank.get_account(account.id)).balance == usd("40.00")
 ```
+
+`usd("100.00")` is a small test helper for `Money(Decimal("100.00"), Currency.USD)`.
 
 The second test is the one that proves the lock works: without it, both withdrawals could pass
 the balance check.

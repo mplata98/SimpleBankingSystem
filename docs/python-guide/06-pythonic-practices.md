@@ -90,18 +90,29 @@ class Client:
 `rename()`, rather than a validating `@name.setter`: an assignment like `x.attr = value` looks as
 if it can't fail, so a setter that raises domain errors surprises readers.
 
-The same pattern guards a balance. The example below is **illustrative; the real `Account`
-arrives in CR 03**:
+The same pattern guards a balance in [`src/banking/account.py`](../../src/banking/account.py)
+(trimmed):
 
 ```python
 class Account:
-    ...
+    def __init__(self, client_id: UUID, currency: Currency) -> None:
+        ...
+        self._balance = Money(Decimal("0"), currency)
 
     @property
     def balance(self) -> Money:
-        """Current balance. Changes only via deposit() and withdraw()."""
+        """Current balance. Changes only through deposit() and withdraw()."""
         return self._balance
+
+    def deposit(
+        self, money: Money, *, client: Client, performed_by: UUID, clock: Clock = utc_now
+    ) -> Transaction: ...
 ```
+
+There is no `@balance.setter`: money moves only through the domain verbs `deposit()` and
+`withdraw()`, and each one returns the `Transaction` it produced, so every balance change leaves a
+record. Returning `self._balance` directly is safe because `Money` is immutable; no defensive copy
+is needed.
 
 **DON'T** add a `@x.setter` unless outside code genuinely needs to assign the value.
 
@@ -115,24 +126,36 @@ Java pre-records: constructor, `equals`, `hashCode`, `toString` by hand. Python:
 [`@dataclass`](https://docs.python.org/3/library/dataclasses.html) generates `__init__`,
 `__repr__` and `__eq__` for you.
 
+A trimmed copy of [`src/banking/transaction.py`](../../src/banking/transaction.py):
+
 ```python
 from dataclasses import dataclass, field
-from datetime import datetime, UTC
-from decimal import Decimal
-from enum import Enum
+from datetime import datetime
+from enum import StrEnum
+from uuid import UUID, uuid4
 
-class TransactionType(Enum):
-    DEPOSIT = "deposit"
-    WITHDRAWAL = "withdrawal"
+class TransactionType(StrEnum):
+    DEPOSIT = "DEPOSIT"
+    WITHDRAWAL = "WITHDRAWAL"
+    ...
 
-# DO: immutable value object
-@dataclass(frozen=True, slots=True)
+# DO: immutable record; kw_only=True forces Transaction(account_id=..., amount=..., ...)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Transaction:
+    account_id: UUID
     client_name: str
     type: TransactionType
-    amount: Decimal
-    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+    amount: Money
+    timestamp: datetime          # no default: it comes from an injected clock
+    ...
+    id: UUID = field(default_factory=uuid4)
 ```
+
+`timestamp` deliberately has **no** `default_factory=datetime.now`: a hidden call to the real
+clock would make every test depend on the current time. `Account` passes the time from a clock
+function it is given (see [page 7, controlling time](07-testing.md#7-mocks-and-test-doubles)).
+`kw_only=True` is Python's built-in answer to the Java builder pattern: with 11 fields, several of
+the same type, positional arguments would be easy to swap silently.
 
 - **DO** use `frozen=True` for records that must not change (audit trails, money values).
 - **DO** use `slots=True` for small, numerous objects: less memory, and typos like
@@ -140,7 +163,8 @@ class Transaction:
 - **DO** use `field(default_factory=list)` for mutable defaults, never `= []` (see section 10).
 - **DO** still write `__str__` yourself when users need friendlier output than `__repr__`.
 - **DON'T** use a dataclass for objects that are mostly behaviour with protected state (such
-  as `Account` with its guarded balance, CR 03); a normal class is clearer there.
+  as [`Account`](../../src/banking/account.py) with its guarded balance); a normal class is
+  clearer there.
 
 **Value object vs entity.** `Money` ([`money.py`](../../src/banking/money.py)) is a *value
 object*: two `Money(Decimal("10.00"), Currency.USD)` are the same value, so the dataclass-generated
@@ -181,8 +205,12 @@ def format_amount(amount: Decimal) -> str:
 **DON'T** build Singletons. A module is already a singleton: create one instance at module
 level if you really need shared state (and usually you don't; pass the object in).
 
-**DON'T** write Factory classes. A function (or a `@classmethod` like `Client.from_dict(...)`)
-does the job.
+**DON'T** write Factory classes. A function, or a `@classmethod` alternative constructor, does
+the job. `Account.open(client, currency, initial_balance, *, performed_by)` in
+[`account.py`](../../src/banking/account.py) is one: `__init__` cannot return the opening
+`DEPOSIT` transaction, so `open` builds the account with `cls(...)`, deposits, and returns both as
+a tuple, which the caller unpacks: `account, opening = Account.open(...)`. Java would need a result
+class for that.
 
 **DON'T** create `IThing` interfaces "in case" there's a second implementation (see section 5).
 
@@ -245,11 +273,20 @@ class BankingError(Exception):
     """Base class for all banking errors."""
 
 class InsufficientFundsError(BankingError):
-    def __init__(self, balance: Decimal, requested: Decimal) -> None:
-        super().__init__(f"Cannot withdraw {requested}: balance is only {balance}")
+    """A debit (a withdrawal, later a transfer) is larger than the account balance."""
+
+    def __init__(self, *, balance: Money, requested: Money) -> None:
+        super().__init__(f"Insufficient funds: requested {requested}, balance is {balance}")
         self.balance = balance
         self.requested = requested
 ```
+
+This is the real one from [`exceptions.py`](../../src/banking/exceptions.py). Two details:
+
+- The arguments are **keyword-only** (the bare `*`): both are `Money`, so swapping them
+  positionally would type-check and silently produce a wrong message.
+- The message names **no operation**: withdrawals and (later) transfers raise the same error, so
+  "cannot withdraw" would be wrong for half of its uses. The caller already knows what it called.
 
 **DO** end exception names with `Error`.
 **DO** raise built-in exceptions when they fit exactly: `ValueError` (bad value),
@@ -263,13 +300,13 @@ original traceback.
 ```python
 # DON'T
 try:
-    bank.withdraw(client_id, amount)
+    account.withdraw(money, client=client, performed_by=SYSTEM_USER_ID)
 except Exception:          # hides bugs such as typos (AttributeError)
     pass
 
 # DO: catch only what you can handle, as narrowly as possible
 try:
-    bank.withdraw(client_id, amount)
+    account.withdraw(money, client=client, performed_by=SYSTEM_USER_ID)
 except InsufficientFundsError as err:
     print(f"Declined: {err}")
 ```
@@ -331,11 +368,12 @@ def find(ids: list[int]) -> dict[int, str] | None: ...
 
 ```python
 # Comprehensions instead of build-a-list loops
-balances = [c.balance for c in clients]
-rich = {c.id: c for c in clients if c.balance > 1000}
+balances = [a.balance for a in accounts]
+usd_accounts = [a for a in accounts if a.currency is Currency.USD]
+rich = {a.id: a for a in usd_accounts if a.balance > Money(Decimal("1000"), Currency.USD)}
 
 # Generator expressions for aggregates (no intermediate list)
-total = sum(c.balance for c in clients)
+total = sum((a.balance for a in usd_accounts), start=Money(Decimal("0"), Currency.USD))
 
 # Iterate directly; enumerate if you need an index
 for i, tx in enumerate(transactions, start=1):
@@ -345,10 +383,10 @@ for i, tx in enumerate(transactions, start=1):
 for name, amount in zip(names, amounts, strict=True): ...
 
 # f-strings for formatting
-msg = f"{client.name} has {client.balance:.2f}"
+msg = f"{client.name}: {account.balance}"
 
 # Truthiness: empty collections are falsy
-if not client.transactions:
+if not transactions:
     print("No transactions yet")
 
 # Unpacking
@@ -357,6 +395,10 @@ first, *rest = transactions
 # dict.get / setdefault instead of containsKey dances
 count = counts.get(key, 0)
 ```
+
+`sum()` needs `start=` for anything that is not a number: its default start is the integer `0`,
+and `0 + Money(...)` raises `TypeError`. The balances are filtered to one currency first, because
+adding USD to EUR raises `CurrencyMismatchError`.
 
 **DON'T** write `for i in range(len(items)):` just to index `items[i]`.
 **DON'T** write `if len(items) == 0:` or `if flag == True:`.
@@ -382,7 +424,12 @@ def __init__(self, name: str, history: list[Transaction] | None = None) -> None:
 **Floats for money.** `0.1 + 0.2 == 0.30000000000000004`. **DO** use `decimal.Decimal`, and
 build it from strings: `Decimal("0.10")`, not `Decimal(0.1)`.
 
-**Naive datetimes.** **DO** use timezone-aware times: `datetime.now(UTC)`.
+**Naive datetimes.** **DO** use timezone-aware times: `datetime.now(UTC)`. Comparing a naive and
+an aware datetime raises `TypeError`, often far from where the naive one was made. When you need
+"this is UTC", **DO** check `dt.tzinfo is UTC`, not "the offset is zero": `Europe/London` has
+offset zero only in winter, so an offset check passes every test written in January and fails in
+July. `Transaction.__post_init__` in [`transaction.py`](../../src/banking/transaction.py) does
+exactly this.
 
 **Returning internal mutable state.** Returning `self._transactions` lets callers mutate it.
 **DO** return a copy (`list(self._transactions)`) or a `tuple`.
@@ -450,20 +497,29 @@ with open("statement.txt", "w", encoding="utf-8") as f:
 classes and functions, in Google style:
 
 ```python
-def withdraw(self, amount: Decimal) -> Transaction:
-    """Withdraw money from the account.
+# src/banking/account.py
+def withdraw(
+    self, money: Money, *, client: Client, performed_by: UUID, clock: Clock = utc_now
+) -> Transaction:
+    """Take money out and return the WITHDRAWAL transaction. The account does not store it.
 
-    Args:
-        amount: The amount to withdraw. Must be positive.
-
-    Returns:
-        The recorded withdrawal transaction.
+    The balance may reach exactly zero, never below. ``client`` and ``clock`` work as in
+    ``deposit()``.
 
     Raises:
-        InvalidAmountError: If amount is zero or negative.
-        InsufficientFundsError: If amount exceeds the balance.
+        TypeError: If money is not Money or client is not a Client.
+        ValueError: If client does not own this account, or the clock does not return a
+            UTC datetime.
+        AccountClosedError: If the account is closed.
+        CurrencyMismatchError: If money is in another currency.
+        InvalidAmountError: If money is zero or negative.
+        InsufficientFundsError: If money is larger than the balance. The balance is unchanged.
     """
 ```
+
+Add `Args:` and `Returns:` sections when the summary line and the signature don't already make
+them clear. **DO** list every exception a method can raise in its own docstring, even when it
+shares most of them with a sibling method: a docstring is read on its own (`help()`, IDE hover).
 
 **DON'T** write comments that repeat the code. Comment *why*, not *what*.
 

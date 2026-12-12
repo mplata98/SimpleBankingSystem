@@ -39,9 +39,13 @@ VS Code runs the formatter on save (see `.vscode/settings.json`).
 Python doesn't check types at runtime, but type hints let mypy check them *before* running:
 
 ```python
-def deposit(self, amount: Decimal) -> None: ...
+# src/banking/account.py
+def deposit(
+    self, money: Money, *, client: Client, performed_by: UUID, clock: Clock = utc_now
+) -> Transaction: ...
 
-client.deposit("100")   # mypy: Argument 1 has incompatible type "str"; expected "Decimal"
+account.deposit("100", client=client, performed_by=SYSTEM_USER_ID)
+# mypy: Argument 1 to "deposit" of "Account" has incompatible type "str"; expected "Money"
 ```
 
 Run with `mypy`. Hints also make code self-documenting and power editor autocomplete.
