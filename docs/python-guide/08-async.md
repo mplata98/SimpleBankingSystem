@@ -28,7 +28,7 @@ timers). It does **not** make CPU-heavy code faster; for that you need processes
 | `thenApply(...)` chains | Plain sequential code with `await` |
 | `ExecutorService` thread pool | Event loop (one thread) |
 | `CompletableFuture.allOf(...)` | `asyncio.gather(...)` / `asyncio.TaskGroup` |
-| `synchronized` / `ReentrantLock` | `asyncio.Lock` |
+| `synchronized` / `ReentrantLock` | `asyncio.Lock` (not reentrant) |
 | Virtual threads (Loom) | Closest relative, but async in Python is explicit: you must write `await` |
 
 ---
@@ -63,10 +63,10 @@ Key facts:
 ```python
 # DON'T: creates a coroutine and throws it away. Nothing happens.
 # Python warns "coroutine 'deposit' was never awaited"; mypy and ruff can catch it too.
-bank.deposit(account_id, money, performed_by)
+bank.deposit(account_id, money, performed_by=user_id)
 
-# DO  (`Bank.deposit` arrives in CR 06)
-await bank.deposit(account_id, money, performed_by)
+# DO
+await bank.deposit(account_id, money, performed_by=user_id)
 ```
 
 ---
@@ -151,12 +151,12 @@ current `await`) and the `async with` raises `TimeoutError`.
 "Single-threaded" doesn't mean "no race conditions". Any `await` is a point where another
 coroutine can run and change shared state:
 
-These examples are illustrative; `Bank.withdraw` arrives in CR 06. They use the real storage
-API from CR 04: a unit of work per operation (section 7), whose repositories hand out copies.
+The examples use the real storage API from CR 04: a unit of work per operation (section 7),
+whose repositories hand out copies.
 
 ```python
 # DON'T: read-check-write across awaits, without a lock
-async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
+async def withdraw(self, account_id: UUID, money: Money, *, performed_by: UUID) -> Transaction:
     async with self._new_uow() as uow:
         account = await uow.accounts.get(account_id)       # each call loads its own copy
         client = await uow.clients.get(account.client_id)  # <- another withdrawal can run here
@@ -176,25 +176,45 @@ doesn't stop two operations from overwriting each other; that is the lock's job.
 
 ```python
 # DO: guard the whole read-check-write sequence with an asyncio.Lock
-async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
-    async with self._lock_for(account_id):       # the lock encloses the whole block...
-        async with self._new_uow() as uow:
-            account = await uow.accounts.get(account_id)
-            client = await uow.clients.get(account.client_id)
-            transaction = account.withdraw(      # domain method validates and raises
-                money, client=client, performed_by=performed_by, clock=self._clock
-            )
-            await uow.accounts.update(account)
-            await uow.transactions.append(transaction)
-        # ...including the commit when the inner block exits
+async def withdraw(self, account_id: UUID, money: Money, *, performed_by: UUID) -> Transaction:
+    async with (
+        self._lock_for(account_id),              # outer: entered first, released last...
+        self._new_uow() as uow,                  # inner: commits when the block exits
+    ):
+        account = await uow.accounts.get(account_id)
+        client = await uow.clients.get(account.client_id)
+        transaction = account.withdraw(          # domain method validates and raises
+            money, client=client, performed_by=performed_by, clock=self._clock
+        )
+        await uow.accounts.update(account)
+        await uow.transactions.append(transaction)
+    # ...so the lock is released only after the commit
     return transaction
 ```
+
+The real code is `Bank._change_balance` in [`bank.py`](../../src/banking/bank.py) (CR 06), which
+`deposit` and `withdraw` share. One `async with` with two managers is the same as nesting them;
+the first one listed is the outer one, so it is released last (Java's try-with-resources also
+closes in reverse order). That order is the point: listed the other way round, the lock would be
+released before the commit, and the next waiter could read the old balance.
 
 - **DO** use `asyncio.Lock`, never `threading.Lock`, in async code (a threading lock blocks
   the entire loop).
 - **DO** keep critical sections short; don't do unrelated waiting while holding a lock.
 - Code *between* two awaits is atomic with respect to other coroutines. Pure synchronous
   logic (like `Account.withdraw`) is therefore safe once you hold the lock.
+
+**One lock per account: the registry.** `Bank` keeps
+`self._locks = defaultdict(asyncio.Lock)` and reads it through `_lock_for(account_id)`, which is
+just `return self._locks[account_id]`. A missing key makes `defaultdict` call `asyncio.Lock()`, so
+each account gets its lock the first time it is used. Java developers reach for
+`ConcurrentHashMap.computeIfAbsent` here; it isn't needed, because there is no `await` between
+"not there" and "inserted", so no other task can run in between.
+
+**DON'T** re-acquire a lock you already hold. `asyncio.Lock` is **not reentrant** (unlike Java's
+`ReentrantLock` or `synchronized`): a task that holds an account's lock and calls another method
+that takes the same lock waits for itself forever. Inside a locked block, call the synchronous
+`Account` methods directly, never `self.deposit` / `self.withdraw`.
 
 ---
 
@@ -375,40 +395,72 @@ function, even though the tests that use it are async:
 @pytest.fixture
 def bank(new_uow: UnitOfWorkFactory) -> Bank:  # sync: building a Bank awaits nothing
     return Bank(new_uow=new_uow, clock=fixed_clock)
-
-# A fixture may be `async def` (auto mode runs it) when its setup awaits, e.g. pre-creating clients.
 ```
 
-Illustrative until CR 06 (`withdraw`):
+A fixture may be `async def` (auto mode runs it) when its setup awaits. The `opened_account`
+fixture in [`tests/test_bank.py`](../../tests/test_bank.py) is one: it creates a client and opens
+an account with 100.00 USD through `bank`, and is annotated with what it returns (`-> Account`).
+
+The test that proves the per-account lock works, from `tests/test_bank.py` (shortened):
 
 ```python
-import pytest
+async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+) -> None:
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            *(
+                racing_bank.withdraw(opened_account.id, usd("20.00"), performed_by=SYSTEM_USER_ID)
+                for _ in range(10)
+            ),
+            return_exceptions=True,
+        )
 
-async def test_withdraw_more_than_balance_raises(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
-
-    with pytest.raises(InsufficientFundsError):
-        await bank.withdraw(account.id, usd("150.00"), SYSTEM_USER_ID)
-
-async def test_concurrent_withdrawals_cannot_overdraw(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
-
-    results = await asyncio.gather(
-        bank.withdraw(account.id, usd("60.00"), SYSTEM_USER_ID),
-        bank.withdraw(account.id, usd("60.00"), SYSTEM_USER_ID),
-        return_exceptions=True,
-    )
-
-    assert sum(isinstance(r, InsufficientFundsError) for r in results) == 1
-    assert (await bank.get_account(account.id)).balance == usd("40.00")
+    assert Counter(type(result) for result in results) == {
+        Transaction: 5,
+        InsufficientFundsError: 5,
+    }
+    assert (await bank.get_account(opened_account.id)).balance == usd("0.00")
 ```
 
 `usd("100.00")` is a small test helper for `Money(Decimal("100.00"), Currency.USD)`.
 
-The second test is the one that proves the lock works: without it, both withdrawals could pass
-the balance check.
+**A race test needs a place to race.** The in-memory repositories are `async def`, but none of
+their `await`s ever suspends, and taking a free `asyncio.Lock` doesn't suspend either. So ten
+"concurrent" withdrawals through the plain `bank` fixture run strictly one after the other, and
+this test **passes without any lock**: it proves nothing. `racing_bank` injects a unit of work
+that yields to the event loop just before committing, where a database round trip would pause:
+
+```python
+class YieldingUnitOfWork(InMemoryUnitOfWork):
+    @override
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        # No try/finally on purpose: in a `finally`, exc_type would still be None, so a
+        # cancelled operation would commit. Cancelled here, the staged changes are dropped.
+        await asyncio.sleep(0)  # a yield point, not a delay: lets every other ready task run
+        await super().__aexit__(exc_type, exc, traceback)
+```
+
+`await asyncio.sleep(0)` is a yield point, not a delay: it hands control to every other ready
+task once and comes straight back, so it doesn't break the "no real delays" rule below. With it,
+remove the lock and the test fails: all ten 20.00 withdrawals from 100.00 succeed, the balance
+ends at 80.00 and the ledger has 11 entries, so the ledger no longer adds up to the balance.
+**DO** check that a concurrency test fails when the lock is removed.
+
+Two more tools in that test:
+
+- **`gather(..., return_exceptions=True)`, not a `TaskGroup`.** Five withdrawals are *expected*
+  to fail. A `TaskGroup` would cancel the remaining tasks at the first `InsufficientFundsError`
+  and raise an `ExceptionGroup`; `gather` with `return_exceptions=True` returns every result or
+  exception, in call order. When nothing should fail, prefer the `TaskGroup`.
+- **`asyncio.timeout(1)` as a hang guard.** A broken lock (never released, or one lock shared by
+  every account) would otherwise hang the test suite instead of failing it. It is an upper bound,
+  not a wait: the test passes in milliseconds.
 
 **DO** test synchronous domain classes with ordinary sync tests; only the async layers need
 async tests.

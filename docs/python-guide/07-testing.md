@@ -369,7 +369,13 @@ async def test_create_client_returns_active_client_with_given_name(bank: Bank) -
 
 **DO** keep domain-class tests (`Client`, `Account`, `Transaction`) synchronous; they have nothing
 to await.
-**DO** test concurrency explicitly, e.g. two simultaneous withdrawals with `asyncio.gather`.
+**DO** test concurrency explicitly, e.g. ten simultaneous withdrawals with `asyncio.gather`,
+and make sure the race can happen: inject a yield point (`YieldingUnitOfWork` in
+[`tests/test_bank.py`](../../tests/test_bank.py)) and check that the test fails without the
+lock (see [page 8, section 9](08-async.md#9-testing-async-code)).
+**DO** make a fixture `async def` when its setup awaits: `opened_account` in `tests/test_bank.py`
+opens an account through `bank`. Annotate it with what it returns (`-> Account`), not a coroutine
+type.
 **DON'T** add `@pytest.mark.asyncio` (auto mode makes it redundant) or manage event loops yourself.
 
 ### API tests

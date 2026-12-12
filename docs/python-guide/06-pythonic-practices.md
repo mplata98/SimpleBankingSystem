@@ -272,6 +272,35 @@ as the Protocol type**, so you choose that place. Here it is the unit of work's 
 `InMemoryClientRepository`, so a mismatched method signature fails type-checking right there,
 next to the implementation.
 
+**Callback protocols: typing a function parameter.** `Callable[[Account, Money], Transaction]`
+describes positional parameters only. When a function parameter is called with keyword-only
+arguments, a `Protocol` with a `__call__` method describes it exactly. `Bank` in
+[`bank.py`](../../src/banking/bank.py) passes the **unbound** methods `Account.deposit` and
+`Account.withdraw` to one private helper: looked up on the class, a method is a plain function
+whose first parameter is `self`, so `Account.deposit(account, money, client=...)` is the same
+call as `account.deposit(money, client=...)`.
+
+```python
+class _BalanceOperation(Protocol):
+    def __call__(
+        self,
+        account: Account,
+        money: Money,
+        /,
+        *,
+        client: Client,
+        performed_by: UUID,
+        clock: Clock,
+    ) -> Transaction: ...
+
+# in Bank: deposit and withdraw differ only in the operation they pass
+return await self._change_balance(Account.deposit, account_id, money, performed_by)
+```
+
+The `/` makes `account` and `money` positional-only, so any parameter names match (the real
+first one is called `self`); the keyword-only names must match exactly. mypy checks
+`Account.deposit` against the Protocol where it is passed in.
+
 **DO** prefer `Protocol` for "anything with method X" contracts.
 **DO** use `abc.ABC` + `@abstractmethod` only when you want shared base behaviour *and* to
 force subclasses to implement something.

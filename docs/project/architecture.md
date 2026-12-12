@@ -1,8 +1,8 @@
 # Architecture
 
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
-> transactions), CR 04 (repositories and unit of work) and CR 05 (`Bank` for clients and
-> accounts) are implemented; the rest is planned.
+> transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
+> accounts) and CR 06 (deposits and withdrawals) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -206,15 +206,21 @@ Details (implemented in `bank.py`, CR 05):
 - **ID type guards.** A `client_id` / `account_id` that is not a `UUID` raises
   `TypeError("client_id must be a UUID, not str")` before a unit of work opens (otherwise a string
   ID would give a misleading "not found"). Names, currencies and money are checked by `Client`
-  and `Account.open`, not repeated in `Bank`.
+  and `Account`, not repeated in `Bank`. `deposit` and `withdraw` (CR 06) also guard
+  `performed_by`, because nothing downstream checks it (a `str` would end up in the ledger). The
+  guards run before the account's lock is taken, so the lock registry is only ever keyed by
+  `UUID`s.
 - **Check order:** ID guard, then the storage lookup (`...NotFoundError`), then domain validation.
   So `open_account` with an unknown client raises `ClientNotFoundError` even if the currency or
   initial balance is also wrong. `create_client` validates the name before opening a unit of work.
 - **`list_accounts` checks the client:** an unknown client raises `ClientNotFoundError`; a client
   without accounts gives `[]`.
 - **`performed_by`:** the opening deposit uses `SYSTEM_USER_ID` until CR 11 adds logged-in users.
-- **No locks yet.** Opening an account creates a new account no other task can reference, and a
-  rename is a full replacement (last commit wins). Per-account locks come with CR 06.
+- **`open_account` and `rename_client` take no lock.** Opening an account creates a new account
+  no other task can reference yet. A rename changes a client, not an account, and a deposit only
+  *reads* the client (for the name snapshot), so a rename racing a deposit gives it either the old
+  or the new name, both correct at that moment. The locks of `deposit` / `withdraw` are under
+  [Concurrency](#concurrency).
 
 Honest note: with in-memory repositories nothing really waits, so async brings no speed-up
 here. Its value in this project is learning the patterns in a codebase small enough to read.
@@ -262,7 +268,7 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   timezone-aware `datetime`s in any zone (`TypeError` / `ValueError` otherwise), and `start > end`
   raises `ValueError`.
 - **Last commit wins.** The unit of work doesn't detect two blocks updating the same account;
-  CR 06's per-account lock prevents that lost update, and must enclose the whole block, including
+  CR 06's per-account lock prevents that lost update: it encloses the whole block, including
   its exit.
 - `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
   names are personal data).
@@ -273,11 +279,43 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   read-check-write sequence that spans an `await` (a lost update, e.g. two withdrawals both seeing
   the same balance).
 - **One `asyncio.Lock` per account** (owner's decision) guards every read-check-write. Operations on
-  different accounts run in parallel.
+  different accounts run concurrently (interleaved on one event loop, not in parallel: see
+  [08-async.md §1](../python-guide/08-async.md#1-the-mental-model)).
 - **Transfers take both locks in sorted account-ID order**, which prevents deadlocks.
 - Validation happens before any change, and the Unit of Work guarantees all-or-nothing.
 - **Single server instance only** (owner's decision): in-memory locks don't work across processes.
   Multi-instance safety would need database-level locking and is out of scope.
+
+Details (implemented in `bank.py`, CR 06):
+
+- **`deposit` / `withdraw`** take `(account_id, money, *, performed_by)` and return the
+  `Transaction`. `performed_by` is keyword-only and required: both IDs are `UUID`s, so a
+  positional swap would type-check and write the wrong user into the ledger, and with no default
+  CR 11 can't forget to pass the logged-in user. Both share one private helper,
+  `_change_balance`, which receives the unbound `Account.deposit` / `Account.withdraw`.
+- **Lock registry.** `self._locks = defaultdict(asyncio.Lock)`, read through `_lock_for(account_id)`.
+  A lock is created the first time an account ID is used (no `await` between the lookup and the
+  insert, so two tasks can't both create one) and is never removed: removing a lock that a
+  waiting task still holds would let two tasks into the "same" critical section. An unknown ID
+  also leaves an entry behind; CR 10 decides whether to check existence before locking.
+- **The lock encloses the commit.** One `async with (self._lock_for(account_id), self._new_uow() as uow):`.
+  Managers are exited in reverse order, so the unit of work commits before the lock is released;
+  the other way round, the next waiter could read the balance before this change is committed.
+- **Check order:** ID guards, then the lock, then the unit of work, the account lookup
+  (`AccountNotFoundError`), the owner lookup, and the domain checks. So an unknown account is
+  reported before invalid money.
+- **The owner is loaded for every operation**, so the transaction records the client's current
+  name, and `Bank` passes its clock.
+- **Locks live in the `Bank`:** use one `Bank` per storage and per event loop (an `asyncio.Lock`
+  is tied to the loop it is first contended in). Two `Bank` objects over one storage would not
+  share locks.
+- **`asyncio.Lock` is not reentrant.** A `Bank` method holding an account's lock must never call
+  another lock-taking method for the same account (it would wait for itself forever). CR 07's
+  transfer calls the `Account` methods directly inside its own locked block.
+- **Testing the race.** The in-memory repositories never suspend, so concurrent operations
+  through them run one after the other and a race test would pass without a lock. The tests inject
+  a `YieldingUnitOfWork` that does `await asyncio.sleep(0)` before committing, where a database
+  round trip would pause (see [07-testing.md §10](../python-guide/07-testing.md#10-async-tests)).
 
 ## Security
 

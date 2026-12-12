@@ -1,21 +1,45 @@
-"""Bank: the async service that callers use to manage clients and accounts."""
+"""Bank: the async service that callers use to manage clients, accounts and their money."""
 
-from typing import Final, override
+import asyncio
+from collections import defaultdict
+from typing import Final, Protocol, override
 from uuid import UUID
 
 from banking.account import Account
 from banking.client import Client
 from banking.money import Currency, Money
-from banking.transaction import SYSTEM_USER_ID, Clock, utc_now
+from banking.transaction import SYSTEM_USER_ID, Clock, Transaction, utc_now
 from banking.unit_of_work import UnitOfWorkFactory
 
 
+class _BalanceOperation(Protocol):
+    """Account.deposit or Account.withdraw, called unbound: ``operation(account, money, ...)``.
+
+    A callback protocol: Callable[...] can't describe keyword-only parameters, a __call__ can.
+    """
+
+    def __call__(
+        self,
+        account: Account,
+        money: Money,
+        /,
+        *,
+        client: Client,
+        performed_by: UUID,
+        clock: Clock,
+    ) -> Transaction: ...
+
+
 class Bank:
-    """The bank's operations on clients and accounts.
+    """The bank's operations on clients, accounts and their money.
 
     Every method runs in its own unit of work: all of its changes are stored together, or none
     are. Returned clients and accounts are snapshots: changing one changes nothing stored; call a
     Bank method instead.
+
+    Deposits and withdrawals on one account run one at a time (each account has an
+    asyncio.Lock); operations on different accounts run concurrently. The locks live in this
+    object, so use one Bank per storage, in one event loop.
     """
 
     def __init__(self, *, new_uow: UnitOfWorkFactory, clock: Clock = utc_now) -> None:
@@ -24,6 +48,9 @@ class Bank:
         # both are callables and easy to swap positionally.
         self._new_uow: Final = new_uow
         self._clock: Final = clock
+        # One lock per account, created on first use (defaultdict calls asyncio.Lock() for a
+        # missing key). Never shrinks: entries are tiny and accounts are never deleted.
+        self._locks: Final[defaultdict[UUID, asyncio.Lock]] = defaultdict(asyncio.Lock)
 
     async def create_client(self, name: str) -> Client:
         """Register a new client and return it.
@@ -130,6 +157,78 @@ class Bank:
             # wrong ID is an error instead of an empty list.
             await uow.clients.get(client_id)
             return await uow.accounts.list_by_client(client_id)
+
+    async def deposit(self, account_id: UUID, money: Money, *, performed_by: UUID) -> Transaction:
+        """Add money to the account and return the DEPOSIT transaction.
+
+        The new balance and the transaction are stored together, in one unit of work.
+        performed_by is the user who made the deposit (SYSTEM_USER_ID until CR 11).
+        The account is looked up before the money is checked, so an unknown account is
+        reported first.
+
+        Raises:
+            TypeError: If account_id or performed_by is not a UUID, or money is not Money.
+            ValueError: If the clock does not return a UTC datetime.
+            AccountNotFoundError: If no account has this ID.
+            AccountClosedError: If the account is closed.
+            CurrencyMismatchError: If money is not in the account's currency.
+            InvalidAmountError: If money is zero or negative, or the new balance would exceed
+                MAX_AMOUNT.
+        """
+        return await self._change_balance(Account.deposit, account_id, money, performed_by)
+
+    async def withdraw(self, account_id: UUID, money: Money, *, performed_by: UUID) -> Transaction:
+        """Take money out of the account and return the WITHDRAWAL transaction.
+
+        The balance may reach exactly zero, never below. Stored like deposit().
+
+        Raises:
+            TypeError: If account_id or performed_by is not a UUID, or money is not Money.
+            ValueError: If the clock does not return a UTC datetime.
+            AccountNotFoundError: If no account has this ID.
+            AccountClosedError: If the account is closed.
+            CurrencyMismatchError: If money is not in the account's currency.
+            InvalidAmountError: If money is zero or negative.
+            InsufficientFundsError: If money is larger than the balance.
+        """
+        return await self._change_balance(Account.withdraw, account_id, money, performed_by)
+
+    async def _change_balance(
+        self,
+        operation: _BalanceOperation,
+        account_id: UUID,
+        money: Money,
+        performed_by: UUID,
+    ) -> Transaction:
+        """Run one balance operation as a locked read-check-write in one unit of work."""
+        _require_uuid(account_id, "account_id")
+        _require_uuid(performed_by, "performed_by")
+        # The lock encloses the whole unit of work, including its commit: context managers are
+        # entered left to right and exited right to left, so the unit of work commits first and
+        # only then is the lock released. Released any earlier, the next waiter could read the
+        # balance before this change is committed, and one of the two updates would be lost.
+        async with (
+            self._lock_for(account_id),
+            self._new_uow() as uow,
+        ):
+            account = await uow.accounts.get(account_id)  # a private copy
+            # The owner, loaded each time: the transaction records the client's current name.
+            client = await uow.clients.get(account.client_id)
+            # Sync domain call: validates, may raise; nothing is staged yet.
+            transaction = operation(
+                account, money, client=client, performed_by=performed_by, clock=self._clock
+            )
+            await uow.accounts.update(account)
+            await uow.transactions.append(transaction)
+        return transaction
+
+    def _lock_for(self, account_id: UUID) -> asyncio.Lock:
+        """Return the account's lock, creating it on first use.
+
+        Safe without a lock of its own: there is no await between the lookup and the insert,
+        so no other task can run in between.
+        """
+        return self._locks[account_id]
 
     # No __str__: Bank has no user-facing text, so str() falls back to __repr__. The repr shows
     # the dependencies, not counts: counting would need an await, and __repr__ can't await.
