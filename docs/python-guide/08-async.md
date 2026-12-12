@@ -1,0 +1,340 @@
+# 8. Async programming with asyncio
+
+This page is for developers who know the theory of asynchronous programming but haven't
+written much of it. It is also the **async standard for this repository**: the banking system
+uses async on purpose, as a worked example (see [architecture](../project/architecture.md)).
+
+---
+
+## 1. The mental model
+
+Python's `asyncio` is **single-threaded cooperative concurrency**:
+
+- One thread runs an **event loop**.
+- The loop runs one **coroutine** at a time, until that coroutine hits an `await` on something
+  that isn't ready yet (a network reply, a timer, a lock).
+- At that `await`, the coroutine **pauses** and hands control back to the loop, which runs
+  another coroutine that is ready.
+- Nothing else can interrupt a coroutine between two `await`s. That is the big difference
+  from threads.
+
+So async helps when your program spends time **waiting** (I/O: network, databases, files,
+timers). It does **not** make CPU-heavy code faster; for that you need processes
+(`concurrent.futures.ProcessPoolExecutor`) or, in 3.13+, the experimental free-threaded build.
+
+| Java | Python asyncio |
+| --- | --- |
+| `CompletableFuture<T>` | Coroutine / `asyncio.Task` |
+| `thenApply(...)` chains | Plain sequential code with `await` |
+| `ExecutorService` thread pool | Event loop (one thread) |
+| `CompletableFuture.allOf(...)` | `asyncio.gather(...)` / `asyncio.TaskGroup` |
+| `synchronized` / `ReentrantLock` | `asyncio.Lock` |
+| Virtual threads (Loom) | Closest relative, but async in Python is explicit: you must write `await` |
+
+---
+
+## 2. Syntax: `async def` and `await`
+
+```python
+import asyncio
+
+async def fetch_balance(client_id: int) -> int:   # a coroutine function
+    await asyncio.sleep(0.1)                       # pretend I/O; yields to the loop
+    return 100
+
+async def main() -> None:
+    balance = await fetch_balance(1)               # run it and wait for the result
+    print(balance)
+
+asyncio.run(main())                                # start the loop, run main(), close the loop
+```
+
+Key facts:
+
+- Calling `fetch_balance(1)` does **not** run it. It returns a *coroutine object*. Only
+  `await` (or wrapping it in a task) runs it.
+- `await` is only allowed inside `async def`.
+- `asyncio.run()` is the one entry point of a program. Call it once, at the top level.
+- An `async def` function "colours" its callers: whoever calls it must also be async (or call
+  `asyncio.run`). This is why you decide on async at the **edges** of a design, not halfway in.
+
+**DON'T** forget the `await`:
+
+```python
+# DON'T: creates a coroutine and throws it away. Nothing happens.
+# Python warns "coroutine 'deposit' was never awaited"; mypy and ruff can catch it too.
+bank.deposit(client_id, amount)
+
+# DO
+await bank.deposit(client_id, amount)
+```
+
+---
+
+## 3. Running things concurrently
+
+Sequential `await`s run one after another, so total time is the sum:
+
+```python
+a = await fetch_balance(1)   # 0.1 s
+b = await fetch_balance(2)   # another 0.1 s
+```
+
+To overlap the waiting, start them together.
+
+### `asyncio.TaskGroup` (preferred, Python 3.11+)
+
+```python
+async def main() -> None:
+    async with asyncio.TaskGroup() as tg:
+        task_a = tg.create_task(fetch_balance(1))
+        task_b = tg.create_task(fetch_balance(2))
+    # leaving the block waits for all tasks: total ≈ 0.1 s
+    print(task_a.result(), task_b.result())
+```
+
+If one task fails, the group **cancels the others** and raises an `ExceptionGroup`. This is
+"structured concurrency": no task can outlive the block that created it.
+
+### `asyncio.gather`
+
+```python
+a, b = await asyncio.gather(fetch_balance(1), fetch_balance(2))
+```
+
+Shorter and returns results in order, but on failure the other tasks keep running unless you
+handle it. **DO** prefer `TaskGroup` in new code; `gather` is fine for simple fan-out where
+you want the results as a list.
+
+### Handling `ExceptionGroup`
+
+```python
+try:
+    async with asyncio.TaskGroup() as tg:
+        ...
+except* InsufficientFundsError as eg:      # note the star: except*
+    for err in eg.exceptions:
+        print(f"Declined: {err}")
+```
+
+### Tasks vs coroutines
+
+- A **coroutine** is the paused function object. It does nothing until awaited.
+- A **task** (`tg.create_task(...)` or `asyncio.create_task(...)`) is a coroutine scheduled on
+  the loop. It starts running at the next `await`, in the background.
+
+**DON'T** call `asyncio.create_task(...)` and forget about the result. The loop keeps only a
+weak reference, so an unreferenced task can be garbage-collected mid-run, and its exceptions
+are lost. Use a `TaskGroup`, or keep a reference and await it.
+
+---
+
+## 4. Timeouts and cancellation
+
+```python
+async with asyncio.timeout(2):            # Python 3.11+
+    balance = await repository.get(client_id)
+```
+
+On timeout, the inner code is **cancelled** (a `CancelledError` is raised inside it at its
+current `await`) and the `async with` raises `TimeoutError`.
+
+**DO** let `CancelledError` propagate. If you catch it for cleanup, re-raise it.
+**DON'T** swallow cancellation. `CancelledError` derives from `BaseException`, so
+`except Exception:` correctly lets it through, but a bare `except:` or
+`except BaseException:` that doesn't re-raise breaks timeouts and `TaskGroup` shutdown.
+
+---
+
+## 5. Shared state and locks
+
+"Single-threaded" doesn't mean "no race conditions". Any `await` is a point where another
+coroutine can run and change shared state:
+
+```python
+# DON'T: check-then-act across an await
+async def withdraw(self, client_id: int, amount: Decimal) -> None:
+    client = await self._repo.get(client_id)
+    if client.balance < amount:
+        raise InsufficientFundsError(...)
+    await self._audit_log.write(...)      # <- another withdrawal can run here
+    client.withdraw(amount)               # balance may have changed: overdraft!
+```
+
+```python
+# DO: guard the whole read-check-write sequence with an asyncio.Lock
+async def withdraw(self, client_id: int, amount: Decimal) -> Transaction:
+    async with self._lock_for(client_id):
+        client = await self._repo.get(client_id)
+        transaction = client.withdraw(amount)   # domain method validates and raises
+        await self._repo.save(client)
+        return transaction
+```
+
+- **DO** use `asyncio.Lock`, never `threading.Lock`, in async code (a threading lock blocks
+  the entire loop).
+- **DO** keep critical sections short; don't do unrelated waiting while holding a lock.
+- Code *between* two awaits is atomic with respect to other coroutines. Pure synchronous
+  logic (like `Client.withdraw`) is therefore safe once you hold the lock.
+
+---
+
+## 6. Never block the event loop
+
+The loop runs one thing at a time, so a blocking call freezes **everything**.
+
+```python
+# DON'T inside async def
+time.sleep(1)                  # blocks the loop for a second
+requests.get(url)              # blocking HTTP
+open("big.csv").read()         # blocking file I/O (small files are usually fine)
+heavy_cpu_calculation()        # long CPU work
+
+# DO
+await asyncio.sleep(1)
+async with httpx.AsyncClient() as http:      # an async library
+    await http.get(url)
+await asyncio.to_thread(heavy_or_blocking_call, arg)   # run blocking code in a worker thread
+```
+
+`asyncio.to_thread` (3.9+) is the escape hatch for blocking libraries you can't replace.
+
+Debugging tip: `asyncio.run(main(), debug=True)` (or `PYTHONASYNCIODEBUG=1`) logs callbacks
+that block the loop for more than 100 ms and coroutines that were never awaited. Python 3.14
+also adds `python -m asyncio ps <PID>` and `python -m asyncio pstree <PID>` to inspect the tasks
+of a running program (see [What's new in 3.14](https://docs.python.org/3/whatsnew/3.14.html)).
+
+---
+
+## 7. Async context managers and iterators
+
+`async with` and `async for` are the async versions of `with` and `for`: their setup,
+teardown or "next item" steps can `await`.
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def transaction_scope(repo: ClientRepository) -> AsyncIterator[None]:
+    await repo.begin()
+    try:
+        yield
+        await repo.commit()
+    except BaseException:
+        await repo.rollback()
+        raise
+
+async def stream_transactions(client_id: int) -> AsyncIterator[Transaction]:
+    for tx in await repo.history(client_id):
+        yield tx                                # async generator
+
+async def print_statement(client_id: int) -> None:
+    async for tx in stream_transactions(client_id):
+        print(tx)
+```
+
+---
+
+## 8. Designing with async: where it goes
+
+The **"functional core, async shell"** rule keeps async code simple and testable:
+
+- **Domain objects stay synchronous.** `Client.deposit()` only does arithmetic and validation;
+  there is nothing to wait for, so making it async adds noise and gains nothing.
+- **I/O-facing layers are async.** Repositories (storage), services that coordinate them,
+  and the FastAPI routes (see [page 9](09-fastapi.md)). FastAPI runs the event loop for you
+  through Uvicorn, so the web app never calls `asyncio.run()` itself.
+- **Define async interfaces with `Protocol`**, so an in-memory implementation and a future
+  database or HTTP one are interchangeable.
+
+```python
+from typing import Protocol
+
+class ClientRepository(Protocol):
+    async def add(self, client: Client) -> None: ...
+    async def get(self, client_id: int) -> Client: ...
+    async def remove(self, client_id: int) -> None: ...
+    async def list_all(self) -> list[Client]: ...
+```
+
+**DON'T** mark a function `async` if it never awaits anything, unless it implements an async
+interface (like the in-memory repository, which must match the `Protocol`).
+**DON'T** call `asyncio.run()` inside library code or from inside a running loop; it's for the
+program's entry point only.
+**DON'T** use `asyncio.get_event_loop()` / `loop.run_until_complete()` in new code;
+`asyncio.run()` replaced them.
+
+---
+
+## 9. Testing async code
+
+pytest can't run coroutines on its own; the
+[pytest-asyncio](https://pytest-asyncio.readthedocs.io/) plugin adds that. This repo enables
+**auto mode** in `pyproject.toml`, so any `async def test_...` just works:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+```
+
+```python
+import pytest
+
+@pytest.fixture
+async def bank() -> Bank:            # async fixtures work too
+    return Bank(InMemoryClientRepository())
+
+async def test_withdraw_more_than_balance_raises(bank: Bank) -> None:
+    client = await bank.add_client("Ann", Decimal("100"))
+
+    with pytest.raises(InsufficientFundsError):
+        await bank.withdraw(client.id, Decimal("150"))
+
+async def test_concurrent_withdrawals_cannot_overdraw(bank: Bank) -> None:
+    client = await bank.add_client("Ann", Decimal("100"))
+
+    results = await asyncio.gather(
+        bank.withdraw(client.id, Decimal("60")),
+        bank.withdraw(client.id, Decimal("60")),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(r, InsufficientFundsError) for r in results) == 1
+    assert (await bank.get_client(client.id)).balance == Decimal("40")
+```
+
+The second test is the one that proves the lock works: without it, both withdrawals could pass
+the balance check.
+
+**DO** test synchronous domain classes with ordinary sync tests; only the async layers need
+async tests.
+**DON'T** use `asyncio.sleep()` with real delays to "wait for" something in tests; await the
+thing directly.
+**DON'T** create or manage event loops yourself in tests; the plugin gives each test a fresh one.
+
+---
+
+## Checklist
+
+- [ ] Every coroutine call is awaited (or owned by a `TaskGroup`).
+- [ ] No blocking calls inside `async def`; blocking work goes through `asyncio.to_thread`.
+- [ ] Read-check-write sequences on shared state hold an `asyncio.Lock`.
+- [ ] Domain logic is synchronous; async lives in repositories, services and the entry point.
+- [ ] `asyncio.run()` appears only at the program entry point.
+- [ ] Concurrency behaviour (e.g. simultaneous withdrawals) has a test.
+
+## Further reading
+
+- [asyncio documentation](https://docs.python.org/3/library/asyncio.html), especially
+  [Coroutines and Tasks](https://docs.python.org/3/library/asyncio-task.html)
+- [Developing with asyncio](https://docs.python.org/3/library/asyncio-dev.html): debug mode and
+  common mistakes
+- [PEP 492: async and await syntax](https://peps.python.org/pep-0492/)
+- [PEP 654: Exception groups and `except*`](https://peps.python.org/pep-0654/)
+- [pytest-asyncio documentation](https://pytest-asyncio.readthedocs.io/)
+
+---
+
+<sub>← [7. Testing with pytest](07-testing.md) · [Guide index](README.md) · [9. Web APIs with FastAPI](09-fastapi.md) →</sub>

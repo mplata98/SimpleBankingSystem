@@ -1,0 +1,34 @@
+# Gitleaks configuration: the built-in secret rules (API keys, tokens, private keys, ...)
+# plus extra rules for private information this repo must never contain.
+# Used by the pre-commit hook and by the Security workflow in CI.
+title = "SimpleBankingSystem gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "email-address"
+description = "Email address (private information)"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
+keywords = ["@"]
+  [[rules.allowlists]]
+  description = "Clearly fake example addresses"
+  regexes = ['''@example\.(com|org|net)''', '''noreply@''']
+
+[[rules]]
+id = "local-home-path"
+description = "Absolute path into a user's home directory (leaks usernames and machine layout)"
+# The match includes the character before the path on purpose: gitleaks' default global
+# allowlist ignores matches that *start* with /home/ or /Users/.
+regex = '''[\s"'=(:\x60](?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/)|[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+\\'''
+keywords = ["/home/", "/users/", "\\users\\"]
+
+[[rules]]
+id = "private-ipv4"
+description = "Private network IP address (internal infrastructure)"
+regex = '''\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'''
+keywords = ["10.", "192.168.", "172."]
+
+[[allowlists]]
+description = "This file contains the patterns themselves"
+paths = ['''^\.gitleaks\.toml$''']

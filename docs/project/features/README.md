@@ -1,0 +1,56 @@
+# Feature backlog
+
+Every feature (change request, or CR) gets its own folder here. Together they form a record of
+**what was asked, how it was designed, and how it was actually built**. All of it is committed
+with the code, including reviews and dropped features: this repo is a study record, so the
+process is part of the deliverable.
+
+```
+features/
+├── README.md              # this file: the backlog index
+├── _template/             # copy this folder to start a new feature
+│   ├── request.md         # the change request (from your CR, via the architect)
+│   ├── plan.md            # design and implementation plan (architect agent)
+│   ├── reviews/           # plan and code review reports (python-reviewer)
+│   └── notes.md           # step-by-step log + final summary (scribe agent)
+└── 001-client-management/ # one folder per feature: NNN-short-slug
+    ├── request.md
+    ├── plan.md
+    ├── reviews/
+    └── notes.md
+```
+
+The workflow that fills these files is described in
+[the Claude guide, page 5](../../claude-guide/05-feature-workflow.md). New CRs wait in the
+[inbox](../inbox/README.md) until `/implement-cr` picks them up.
+
+## Starting a feature
+
+Drop your CR in [`../inbox/`](../inbox/README.md) and run `/implement-cr`. It creates the next
+numbered folder from `_template/`, moves the CR in as `request.md`, and runs the workflow. To do
+it by hand: copy `_template/` to `NNN-short-slug/`, write `request.md`, and add a backlog row with
+status **Requested**.
+
+## Statuses
+
+The scribe updates the status after every step.
+
+| Status | Meaning |
+| --- | --- |
+| Requested | Feature folder created from a CR |
+| Planning | Architect is writing or revising `plan.md` |
+| Plan review | Reviewer checking the plan, or plan waiting for your approval |
+| In progress | Plan approved; developer implementing |
+| Code review | Reviewer checking the code, or fixes in progress, or waiting for commit approval |
+| Done | Committed; scribe summary written |
+| Dropped | Decided not to do it (reason in `notes.md`) |
+
+## Backlog
+
+| # | Feature | Status | Request | Plan | Reviews | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| | *No features yet* | | | | | |
+
+---
+
+<sub>[Project docs index](../README.md) · [Back to README](../../../README.md)</sub>
