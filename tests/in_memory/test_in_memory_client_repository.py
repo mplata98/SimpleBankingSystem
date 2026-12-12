@@ -68,6 +68,16 @@ async def test_add_existing_client_raises_value_error(
             await uow.clients.add(client)
 
 
+async def test_add_same_client_twice_in_one_block_raises_value_error(
+    new_uow: UnitOfWorkFactory, client: Client
+) -> None:
+    async with new_uow() as uow:
+        await uow.clients.add(client)
+        # The first add is only staged, not committed, and still counts as stored.
+        with pytest.raises(ValueError, match=re.escape(f"Client {client.id} already exists")):
+            await uow.clients.add(client)
+
+
 async def test_update_persists_rename(new_uow: UnitOfWorkFactory, client: Client) -> None:
     async with new_uow() as uow:
         await uow.clients.add(client)

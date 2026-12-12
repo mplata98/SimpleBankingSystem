@@ -125,7 +125,8 @@ from fastapi import FastAPI
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    app.state.bank = Bank(...)  # startup; unit-of-work factory and clock (CR 05)
+    storage = InMemoryStorage()  # startup: one storage for the app's lifetime
+    app.state.bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))  # default clock
     yield
     # shutdown: close connections here
 
@@ -185,7 +186,8 @@ import pytest
 @pytest.fixture
 async def api() -> AsyncIterator[httpx.AsyncClient]:
     app = create_app()
-    bank = Bank(...)  # unit-of-work factory and clock (CR 05)
+    storage = InMemoryStorage()
+    bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))
     app.dependency_overrides[get_bank] = lambda: bank    # fresh, isolated state per test
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

@@ -1,7 +1,8 @@
 # Architecture
 
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
-> transactions) and CR 04 (repositories and unit of work) are implemented; the rest is planned.
+> transactions), CR 04 (repositories and unit of work) and CR 05 (`Bank` for clients and
+> accounts) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -189,6 +190,31 @@ HTTP ─▶ FastAPI routes (api/) ──await──▶ Bank (async service, lock
                                                └── calls sync methods on ──▶ Account ────┘
                                                                                └── returns ▶ Transaction ─▶ ledger
 ```
+
+Details (implemented in `bank.py`, CR 05):
+
+- **Constructor and composition root.** `Bank(*, new_uow: UnitOfWorkFactory, clock: Clock = utc_now)`,
+  keyword-only. The composition root (a test fixture now, CR 09's `lifespan` later) builds it:
+  `storage = InMemoryStorage()` and `Bank(new_uow=lambda: InMemoryUnitOfWork(storage))`. `Bank`
+  never imports `banking.in_memory`.
+- **One unit of work per method, reads included.** Every method is a single
+  `async with self._new_uow() as uow:` block. A read-only block stages nothing, so its commit is a
+  no-op. `open_account` stages the account and its opening `DEPOSIT` in the same block.
+- **Snapshots are returned.** Reads return the repository's copies; `create_client`,
+  `rename_client` and `open_account` return the object they built or changed, which is safe
+  because storage holds a deep copy. Changing a returned object changes nothing stored.
+- **ID type guards.** A `client_id` / `account_id` that is not a `UUID` raises
+  `TypeError("client_id must be a UUID, not str")` before a unit of work opens (otherwise a string
+  ID would give a misleading "not found"). Names, currencies and money are checked by `Client`
+  and `Account.open`, not repeated in `Bank`.
+- **Check order:** ID guard, then the storage lookup (`...NotFoundError`), then domain validation.
+  So `open_account` with an unknown client raises `ClientNotFoundError` even if the currency or
+  initial balance is also wrong. `create_client` validates the name before opening a unit of work.
+- **`list_accounts` checks the client:** an unknown client raises `ClientNotFoundError`; a client
+  without accounts gives `[]`.
+- **`performed_by`:** the opening deposit uses `SYSTEM_USER_ID` until CR 11 adds logged-in users.
+- **No locks yet.** Opening an account creates a new account no other task can reference, and a
+  rename is a full replacement (last commit wins). Per-account locks come with CR 06.
 
 Honest note: with in-memory repositories nothing really waits, so async brings no speed-up
 here. Its value in this project is learning the patterns in a codebase small enough to read.
