@@ -49,7 +49,7 @@ The scribe updates the status after every step.
 
 | # | Feature | Status | Request | Plan | Reviews | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| | *No features yet* | | | | | |
+| 001 | Money and currencies | Done | [request](001-money-and-currencies/request.md) | [plan](001-money-and-currencies/plan.md) | [plan review 1](001-money-and-currencies/reviews/plan-review-1.md), [plan review 2](001-money-and-currencies/reviews/plan-review-2.md), [code review 1](001-money-and-currencies/reviews/code-review-1.md), [code review 2](001-money-and-currencies/reviews/code-review-2.md) | [notes](001-money-and-currencies/notes.md) |
 
 ---
 

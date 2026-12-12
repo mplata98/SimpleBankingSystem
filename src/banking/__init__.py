@@ -1,11 +1,25 @@
 """Simple Banking System.
 
-Public classes (Client, Bank, Transaction, ...) will be re-exported here
-once they are implemented, so users can write ``from banking import Bank``.
+The public classes and functions are re-exported here, so users can write
+``from banking import Money, Currency`` instead of importing from each module.
 """
 
 from importlib.metadata import version
 
+from banking.exceptions import BankingError, CurrencyMismatchError, InvalidAmountError
+from banking.money import Currency, Money, require_positive
+
 # Single source of truth for the version is pyproject.toml (bumped by release-please);
 # read it from the installed package metadata instead of repeating it here.
 __version__ = version("simple-banking-system")
+
+# The names that make up the package's public API (also what `from banking import *` imports).
+__all__ = [
+    "BankingError",
+    "Currency",
+    "CurrencyMismatchError",
+    "InvalidAmountError",
+    "Money",
+    "__version__",
+    "require_positive",
+]
