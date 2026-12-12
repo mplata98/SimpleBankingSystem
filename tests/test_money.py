@@ -11,12 +11,7 @@ import pytest
 
 from banking.exceptions import CurrencyMismatchError, InvalidAmountError
 from banking.money import Currency, Money, require_positive
-
-
-def usd(amount: str) -> Money:
-    """Build a USD Money through the constructor (not parse), to keep tests short."""
-    return Money(Decimal(amount), Currency.USD)
-
+from helpers import usd
 
 # ---------- Currency ----------
 

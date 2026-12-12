@@ -19,32 +19,9 @@ from banking.exceptions import (
 )
 from banking.money import Currency, Money
 from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType
+from helpers import FIXED_TIME, fixed_clock, usd
 
-FIXED_TIME = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
 ZERO_USD = Money(Decimal("0"), Currency.USD)
-
-
-def fixed_clock() -> datetime:
-    """A clock that always returns FIXED_TIME, so tests never depend on the real time."""
-    return FIXED_TIME
-
-
-def usd(amount: str) -> Money:
-    """Build a USD Money, to keep tests short."""
-    return Money(Decimal(amount), Currency.USD)
-
-
-@pytest.fixture
-def client() -> Client:
-    return Client("Ann Smith")
-
-
-@pytest.fixture
-def account(client: Client) -> Account:
-    """An open USD account of ``client`` holding 100.00 USD."""
-    return Account.open(
-        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
-    )[0]
 
 
 # ---------- AccountStatus ----------

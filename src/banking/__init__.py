@@ -10,7 +10,9 @@ from banking.account import Account, AccountStatus
 from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotFoundError,
     BankingError,
+    ClientNotFoundError,
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
@@ -27,9 +29,11 @@ __version__ = version("simple-banking-system")
 __all__ = [
     "Account",
     "AccountClosedError",
+    "AccountNotFoundError",
     "AccountStatus",
     "BankingError",
     "Client",
+    "ClientNotFoundError",
     "ClientStatus",
     "Currency",
     "CurrencyMismatchError",

@@ -3,22 +3,15 @@
 import dataclasses
 import re
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal
 from uuid import UUID
 
 import pytest
 
-from banking.money import Currency, Money
 from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType, utc_now
+from helpers import FIXED_TIME, usd
 
-FIXED_TIME = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
 ACCOUNT_ID = UUID("11111111-1111-4111-8111-111111111111")
 CLIENT_ID = UUID("22222222-2222-4222-8222-222222222222")
-
-
-def usd(amount: str) -> Money:
-    """Build a USD Money, to keep tests short."""
-    return Money(Decimal(amount), Currency.USD)
 
 
 @pytest.fixture

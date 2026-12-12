@@ -151,35 +151,43 @@ current `await`) and the `async with` raises `TimeoutError`.
 "Single-threaded" doesn't mean "no race conditions". Any `await` is a point where another
 coroutine can run and change shared state:
 
-These examples are illustrative; `Bank.withdraw` arrives in CR 06.
+These examples are illustrative; `Bank.withdraw` arrives in CR 06. They use the real storage
+API from CR 04: a unit of work per operation (section 7), whose repositories hand out copies.
 
 ```python
 # DON'T: read-check-write across awaits, without a lock
 async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
-    account = await self._accounts.get(account_id)       # each call loads its own copy
-    client = await self._clients.get(account.client_id)  # <- another withdrawal can run here
-    transaction = account.withdraw(
-        money, client=client, performed_by=performed_by, clock=self._clock
-    )                                                    # checked against a stale balance
-    await self._accounts.save(account)  # last save wins: 120.00 paid out, balance says 40.00
+    async with self._new_uow() as uow:
+        account = await uow.accounts.get(account_id)       # each call loads its own copy
+        client = await uow.clients.get(account.client_id)  # <- another withdrawal can run here
+        transaction = account.withdraw(
+            money, client=client, performed_by=performed_by, clock=self._clock
+        )                                                  # checked against a stale balance
+        await uow.accounts.update(account)
+        await uow.transactions.append(transaction)
+    # last commit wins: 120.00 paid out, balance says 40.00
     return transaction
 ```
 
 With 100.00 in the account, two concurrent withdrawals of 60.00 both pass the check against
-100.00 and both save 40.00. The balance never goes negative, but one withdrawal is silently
-overwritten: a **lost update**.
+100.00 and both commit 40.00. The balance never goes negative, but one withdrawal is silently
+overwritten: a **lost update**. The unit of work makes each operation all-or-nothing, but it
+doesn't stop two operations from overwriting each other; that is the lock's job.
 
 ```python
 # DO: guard the whole read-check-write sequence with an asyncio.Lock
 async def withdraw(self, account_id: UUID, money: Money, performed_by: UUID) -> Transaction:
-    async with self._lock_for(account_id):
-        account = await self._accounts.get(account_id)
-        client = await self._clients.get(account.client_id)
-        transaction = account.withdraw(   # domain method validates and raises
-            money, client=client, performed_by=performed_by, clock=self._clock
-        )
-        await self._accounts.save(account)
-        return transaction
+    async with self._lock_for(account_id):       # the lock encloses the whole block...
+        async with self._new_uow() as uow:
+            account = await uow.accounts.get(account_id)
+            client = await uow.clients.get(account.client_id)
+            transaction = account.withdraw(      # domain method validates and raises
+                money, client=client, performed_by=performed_by, clock=self._clock
+            )
+            await uow.accounts.update(account)
+            await uow.transactions.append(transaction)
+        # ...including the commit when the inner block exits
+    return transaction
 ```
 
 - **DO** use `asyncio.Lock`, never `threading.Lock`, in async code (a threading lock blocks
@@ -222,26 +230,93 @@ of a running program (see [What's new in 3.14](https://docs.python.org/3/whatsne
 `async with` and `async for` are the async versions of `with` and `for`: their setup,
 teardown or "next item" steps can `await`.
 
+### A real async context manager: the Unit of Work
+
+A class becomes an async context manager by defining `__aenter__` and `__aexit__`. This repo's
+[`InMemoryUnitOfWork`](../../src/banking/in_memory/unit_of_work.py) (CR 04) is one, shortened here:
+
+```python
+class InMemoryUnitOfWork:
+    async def __aenter__(self) -> Self:
+        if self._staging is not None:
+            raise RuntimeError("InMemoryUnitOfWork is already active; create one per operation")
+        staging = InMemoryStorage()              # a private, empty area for this block's writes
+        self._staging = staging
+        self._clients = InMemoryClientRepository(
+            committed=self._storage.clients, staged=staging.clients
+        )
+        ...                                      # accounts and transactions the same way
+        return self                              # what `as uow` binds
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,    # None if the block finished normally
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:                                   # None: never swallow the exception
+        try:
+            if exc_type is None and self._staging is not None:
+                self._storage.apply(self._staging)   # commit: plain dict updates, no await
+        finally:
+            self._staging = None                 # discard: just forget the staging area
+            ...
+
+async with InMemoryUnitOfWork(storage) as uow:
+    account = await uow.accounts.get(account_id)
+    ...                                          # stage changes
+# committed here if the block didn't raise; discarded if it did
+```
+
+Coming from Java, this is try-with-resources, with one difference: `close()` can't tell whether
+the block failed, but `__aexit__` can (through `exc_type`), so it can commit or discard.
+`__aexit__` returns `None` on purpose: a **true** return value tells Python to swallow the
+exception (that is how `contextlib.suppress` works), which would hide every failed transfer.
+Any exception discards the changes, including `asyncio.CancelledError` from a timeout (section 4).
+
+**`ChainMap`, the overlay behind read-your-writes.** Each repository reads through
+`collections.ChainMap(staged, committed)`: a lookup tries `staged` first, then `committed`, and
+**writes always go to the first map** (`view.maps[0]`). So a block sees its own staged changes,
+while the committed dicts stay untouched until `__aexit__` applies them. Java has no standard
+equivalent (you would write an "overlay map" by hand). Python's own name lookup works the same
+way: locals, then globals, then builtins. One limit: `del view[key]` deletes only from the first
+map, and raises `KeyError` if the key exists only in a later one, so a `ChainMap` can't express
+"delete a committed entry". That suits the append-only ledger.
+
+### `@asynccontextmanager`: the shorter alternative
+
+For a simple setup / teardown pair, a generator function decorated with
+`contextlib.asynccontextmanager` saves writing a class. Code before `yield` is `__aenter__`,
+code after it is `__aexit__`:
+
 ```python
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 @asynccontextmanager
-async def transaction_scope(repo: ClientRepository) -> AsyncIterator[None]:
-    await repo.begin()
+async def transaction_scope(session: Session) -> AsyncIterator[None]:
+    await session.begin()
     try:
         yield
-        await repo.commit()
+        await session.commit()
     except BaseException:
-        await repo.rollback()
+        await session.rollback()
         raise
+```
 
-async def stream_transactions(account_id: UUID) -> AsyncIterator[Transaction]:
-    for tx in await ledger.history(account_id):
+The Unit of Work is a class instead, because it also exposes the repositories as properties
+and teaching `__aenter__` / `__aexit__` is part of the point.
+
+### Async iterators
+
+```python
+async def stream_transactions(
+    ledger: TransactionRepository, account_id: UUID
+) -> AsyncIterator[Transaction]:
+    for tx in await ledger.list_by_account(account_id):
         yield tx                                # async generator
 
-async def print_statement(account_id: UUID) -> None:
-    async for tx in stream_transactions(account_id):
+async def print_statement(ledger: TransactionRepository, account_id: UUID) -> None:
+    async for tx in stream_transactions(ledger, account_id):
         print(tx)
 ```
 
@@ -259,13 +334,16 @@ The **"functional core, async shell"** rule keeps async code simple and testable
 - **Define async interfaces with `Protocol`**, so an in-memory implementation and a future
   database or HTTP one are interchangeable.
 
+The real one is in [`repositories.py`](../../src/banking/repositories.py) (CR 04; docstrings
+left out here). There is no `remove`: clients are soft-closed (CR 14), never deleted.
+
 ```python
 from typing import Protocol
 
 class ClientRepository(Protocol):
     async def add(self, client: Client) -> None: ...
     async def get(self, client_id: UUID) -> Client: ...
-    async def remove(self, client_id: UUID) -> None: ...
+    async def update(self, client: Client) -> None: ...
     async def list_all(self) -> list[Client]: ...
 ```
 
@@ -297,7 +375,7 @@ import pytest
 
 @pytest.fixture
 async def bank() -> Bank:            # async fixtures work too
-    return Bank(...)                 # repositories, unit of work and clock (CR 05)
+    return Bank(...)                 # unit-of-work factory and clock (CR 05)
 
 async def test_withdraw_more_than_balance_raises(bank: Bank) -> None:
     client = await bank.create_client("Ann Smith")
