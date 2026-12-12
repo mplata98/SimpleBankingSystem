@@ -30,3 +30,13 @@ class CurrencyMismatchError(BankingError):
         super().__init__(f"Currency mismatch: cannot combine {left} with {right}")
         self.left = left
         self.right = right
+
+
+class InvalidClientNameError(BankingError):
+    """A client name is not acceptable: empty after stripping, or too long."""
+
+    def __init__(self, reason: str) -> None:
+        # The rejected name is left out on purpose: names are personal data, and error
+        # messages end up in logs.
+        super().__init__(f"Invalid client name: {reason}")
+        self.reason = reason

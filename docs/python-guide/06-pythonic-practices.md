@@ -26,7 +26,7 @@ exceptions grouped).
 | Functions, methods, variables | `snake_case` | `get_client`, `client_id` |
 | Classes, exceptions, type aliases | `PascalCase` | `Client`, `InsufficientFundsError` |
 | Constants | `UPPER_SNAKE_CASE` | `MAX_DAILY_WITHDRAWAL` |
-| Internal (non-public) | leading `_` | `_balance`, `_next_id()` |
+| Internal (non-public) | leading `_` | `_balance`, `_validated_name()` |
 
 **DON'T** use Java names: `getBalance()`, `clientList`, `IAccount`, `AccountImpl`,
 `BankManagerFactory`.
@@ -46,40 +46,61 @@ Python: start with a plain attribute. If you later need logic, turn it into a `@
 ```python
 # DON'T
 class Client:
-    def __init__(self, name: str) -> None:
-        self._name = name
+    def __init__(self) -> None:
+        self._status = ClientStatus.ACTIVE
 
-    def get_name(self) -> str:
-        return self._name
+    def get_status(self) -> ClientStatus:
+        return self._status
 
-    def set_name(self, name: str) -> None:
-        self._name = name
+    def set_status(self, status: ClientStatus) -> None:
+        self._status = status
 
-# DO: plain public attribute
+# DO: plain public attribute (this is how `Client.status` works in client.py)
 class Client:
-    def __init__(self, name: str) -> None:
-        self.name = name
+    def __init__(self) -> None:
+        self.status = ClientStatus.ACTIVE
 ```
 
-**DO** use a read-only property when a value must only change through controlled methods
-(this is how `Client.balance` works):
+`Client.status` has no rules yet, so it is a plain attribute. When CR 14 adds `close()`, it can
+turn `status` into a read-only property, and every `client.status` read keeps working unchanged.
+Knowing when *not* to use a property is part of the lesson.
+
+**DO** use a read-only property when a value has an invariant and must only change through
+controlled methods. This is how `Client.name` works in
+[`src/banking/client.py`](../../src/banking/client.py): the name must always be stripped,
+non-empty and at most 100 characters, so outside code can read it but not assign it.
 
 ```python
-from decimal import Decimal
-
 class Client:
     def __init__(self, name: str) -> None:
-        self.name = name
-        self._balance = Decimal("0")
+        self._name = _validated_name(name)
+        ...
 
     @property
-    def balance(self) -> Decimal:
+    def name(self) -> str:
+        """The client's name, stripped. Changes only through ``rename()``."""
+        return self._name
+
+    def rename(self, new_name: str) -> None:
+        """Change the name, with the same validation as on construction."""
+        self._name = _validated_name(new_name)
+```
+
+`client.name = "Bob"` raises `AttributeError`. Renaming is a domain action with its own verb,
+`rename()`, rather than a validating `@name.setter`: an assignment like `x.attr = value` looks as
+if it can't fail, so a setter that raises domain errors surprises readers.
+
+The same pattern guards a balance. The example below is **illustrative; the real `Account`
+arrives in CR 03**:
+
+```python
+class Account:
+    ...
+
+    @property
+    def balance(self) -> Money:
         """Current balance. Changes only via deposit() and withdraw()."""
         return self._balance
-
-    def deposit(self, amount: Decimal) -> None:
-        ...
-        self._balance += amount
 ```
 
 **DON'T** add a `@x.setter` unless outside code genuinely needs to assign the value.
@@ -119,13 +140,22 @@ class Transaction:
 - **DO** use `field(default_factory=list)` for mutable defaults, never `= []` (see section 10).
 - **DO** still write `__str__` yourself when users need friendlier output than `__repr__`.
 - **DON'T** use a dataclass for objects that are mostly behaviour with protected state (such
-  as `Client` with its guarded balance); a normal class is clearer there.
+  as `Account` with its guarded balance, CR 03); a normal class is clearer there.
+
+**Value object vs entity.** `Money` ([`money.py`](../../src/banking/money.py)) is a *value
+object*: two `Money(Decimal("10.00"), Currency.USD)` are the same value, so the dataclass-generated
+`__eq__` is exactly right (a Java `record`). `Client` ([`client.py`](../../src/banking/client.py))
+is an *entity*: two clients called "Ann Smith" are different people, and a client stays the same
+client after a rename. A generated `__eq__` comparing names would be wrong, so `Client` is a plain
+class that keeps `object`'s identity equality. It declares `__slots__ = ("_name", "id", "status")`
+by hand, which fixes the attribute set like a dataclass's `slots=True`; the property name `name`
+must not also appear in `__slots__`, or class creation fails.
 
 ### `__repr__` vs `__str__`
 
 - `__repr__`: for developers, unambiguous, ideally looks like code that recreates the object:
-  `Client(id=1, name='Ann', balance=Decimal('10.00'))`.
-- `__str__`: for end users: `Ann (#1): 10.00`.
+  `Client(id=UUID('1b4e28ba-2fa1-4d2e-883f-0016d3cca427'), name='Ann Smith', status=ClientStatus.ACTIVE)`.
+- `__str__`: for end users: `Ann Smith (ACTIVE, id 1b4e28ba-2fa1-4d2e-883f-0016d3cca427)`.
 - If you only write one, write `__repr__`; `str()` falls back to it.
 
 ---
@@ -359,6 +389,31 @@ build it from strings: `Decimal("0.10")`, not `Decimal(0.1)`.
 
 **Class attributes vs instance attributes.** A list declared in the class body is shared by all
 instances. Initialise per-instance state in `__init__`.
+
+**A class-level ID counter.** The Java reflex `private static int nextId = 1;` becomes
+`_next_id = 1` in the class body. That is hidden global state: every instance in the process shares
+it, tests depend on the order they run in, and two processes (or a restart with a database) hand
+out the same IDs. **DO** generate IDs with `uuid4()` in `__init__`, as `Client` does: unique
+without any coordination.
+
+```python
+# DON'T
+class Client:
+    _next_id = 1
+
+    def __init__(self, name: str) -> None:
+        self.id = Client._next_id
+        Client._next_id += 1
+
+# DO
+from typing import Final
+from uuid import UUID, uuid4
+
+
+class Client:
+    def __init__(self, name: str) -> None:
+        self.id: Final[UUID] = uuid4()
+```
 
 ---
 

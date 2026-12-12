@@ -1,6 +1,7 @@
 # Architecture
 
-> **Status:** in progress. CR 01 (money and currencies) is implemented; the rest is planned.
+> **Status:** in progress. CR 01 (money and currencies) and CR 02 (client) are implemented; the
+> rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -86,7 +87,22 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - **Zero and negative** amounts are valid `Money` (balances, differences). Operations check
     "must be positive" with the `require_positive(money)` guard, which raises `InvalidAmountError`.
 - **Client:** the name must be non-empty after stripping, max 100 characters, and duplicates are
-  allowed. An admin can rename a client.
+  allowed. An admin can rename a client. Details (implemented in `client.py`, CR 02):
+  - **`Client` is a plain class, not a dataclass:** it is an *entity* (identity matters), not a value
+    object like `Money`. `==` and `hash` are inherited from `object`, so two clients are equal only
+    if they are the same object. ID-based equality can come with SQLite (CR 16), if needed.
+  - **`id`** is a plain attribute annotated `Final[UUID]`, set to `uuid4()` in `__init__`. mypy
+    rejects any reassignment; there is no runtime enforcement.
+  - **`name`** is a read-only `@property` backed by `_name`, and changes only through `rename()`
+    (no setter). The length limit is counted **after** stripping, in `str` characters (code
+    points). Only surrounding whitespace is stripped; inner whitespace is kept.
+  - A name that is not a `str` raises `TypeError` (a programming error). An empty or too-long name
+    raises `InvalidClientNameError`, whose message gives only the reason (`Invalid client name:
+    must not be empty`), **never the name itself**: names are personal data, and messages end up
+    in logs. A failed `rename()` keeps the old name.
+  - **`status`** is a `ClientStatus` `StrEnum`: `ACTIVE` (the default) or `CLOSED`. `ANONYMISED`
+    comes with CR 15. It is a plain attribute for now; CR 14 can turn it into a read-only
+    property when it adds `close()`, without changing any reader.
 - **Account:** one currency. A client may have several accounts, including several in the same
   currency. `balance` is a read-only `@property`. `deposit()` and `withdraw()` change it and
   **return** a `Transaction`. They don't store history.
