@@ -368,14 +368,21 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 ```
 
-Illustrative until CR 05 (`Bank`, `create_client`, `open_account`) and CR 06 (`withdraw`):
+The real `bank` fixture in [`tests/conftest.py`](../../tests/conftest.py) is a plain sync
+function, even though the tests that use it are async:
+
+```python
+@pytest.fixture
+def bank(new_uow: UnitOfWorkFactory) -> Bank:  # sync: building a Bank awaits nothing
+    return Bank(new_uow=new_uow, clock=fixed_clock)
+
+# A fixture may be `async def` (auto mode runs it) when its setup awaits, e.g. pre-creating clients.
+```
+
+Illustrative until CR 06 (`withdraw`):
 
 ```python
 import pytest
-
-@pytest.fixture
-async def bank() -> Bank:            # async fixtures work too
-    return Bank(...)                 # unit-of-work factory and clock (CR 05)
 
 async def test_withdraw_more_than_balance_raises(bank: Bank) -> None:
     client = await bank.create_client("Ann Smith")

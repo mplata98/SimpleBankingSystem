@@ -7,6 +7,7 @@ The public classes and functions are re-exported here, so users can write
 from importlib.metadata import version
 
 from banking.account import Account, AccountStatus
+from banking.bank import Bank
 from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
@@ -31,6 +32,7 @@ __all__ = [
     "AccountClosedError",
     "AccountNotFoundError",
     "AccountStatus",
+    "Bank",
     "BankingError",
     "Client",
     "ClientNotFoundError",

@@ -119,9 +119,10 @@ def client() -> Client:
 @pytest.fixture
 def account(client: Client) -> Account:
     """An open USD account of ``client`` holding 100.00 USD (not stored anywhere yet)."""
-    return Account.open(
+    account, _ = Account.open(
         client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
-    )[0]
+    )
+    return account
 
 # tests/test_account.py
 def test_deposit_increases_balance(account: Account, client: Client) -> None:
@@ -129,6 +130,9 @@ def test_deposit_increases_balance(account: Account, client: Client) -> None:
 
     assert account.balance == usd("150.25")
 ```
+
+`Account.open` returns the account and its opening transaction as a tuple; the fixture unpacks
+it and names the unused part `_`, which reads better than indexing with `[0]`.
 
 The `account` fixture asks for the `client` fixture by naming it as a parameter, and the test gets
 the **same** `client` object, so it can pass the account's owner to `deposit`.
@@ -141,16 +145,20 @@ discourages importing `conftest.py`. Rule of thumb: **fixtures in `conftest.py`,
 in `helpers.py`**.
 
 ```python
-# tests/conftest.py  (illustrative: `Bank` arrives in CR 05)
+# tests/conftest.py
 @pytest.fixture
 def bank(new_uow: UnitOfWorkFactory) -> Bank:
-    return Bank(...)  # unit-of-work factory and clock (CR 05)
+    """A Bank over the test's ``storage``, with a fixed clock."""
+    return Bank(new_uow=new_uow, clock=fixed_clock)
 
 # tests/test_bank.py  (async service: async test, see section 10)
 async def test_get_client_returns_created_client(bank: Bank) -> None:
     client = await bank.create_client("Ann Smith")
 
-    assert (await bank.get_client(client.id)).id == client.id
+    loaded = await bank.get_client(client.id)
+
+    assert loaded.id == client.id
+    assert loaded.name == "Ann Smith"
 ```
 
 Repositories hand out **copies** (CR 04), and `Client` keeps identity equality, so a loaded client
@@ -261,6 +269,11 @@ def test_operation_on_closed_account_raises_account_closed(
 **DON'T** mock the domain objects under test (`Client`, `Bank`, `Transaction`). They're cheap,
 fast and deterministic; use the real ones.
 **DO** fake only things that are slow, external or non-deterministic: files, network, the clock.
+**DO** use a small hand-written fake to force a failure the real code can't produce on demand (a
+storage error halfway through an operation). Inject it the way production code is wired:
+`Bank(new_uow=lambda: CrashingLedgerUnitOfWork(storage))` in
+[`tests/test_bank.py`](../../tests/test_bank.py). Fail each write in turn, so the test catches a
+non-atomic implementation whichever write it does first.
 
 Time is the one you'll hit here, since transactions record a timestamp. The best fix is to
 **pass the clock in**. `Account.deposit` and `Account.withdraw` take a
@@ -346,11 +359,12 @@ The service and repository layers are async (see [page 8](08-async.md)). pytest-
 in auto mode, so async tests and fixtures are written like normal ones, just with `async def`:
 
 ```python
-# illustrative: `Bank` arrives in CR 05
-async def test_create_client_registers_client(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+# tests/test_bank.py
+async def test_create_client_returns_active_client_with_given_name(bank: Bank) -> None:
+    client = await bank.create_client("  Ann Smith ")
 
-    assert (await bank.get_client(client.id)).id == client.id   # a copy: compare IDs
+    assert client.name == "Ann Smith"
+    assert client.status is ClientStatus.ACTIVE
 ```
 
 **DO** keep domain-class tests (`Client`, `Account`, `Transaction`) synchronous; they have nothing

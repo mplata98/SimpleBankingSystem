@@ -214,6 +214,22 @@ class for that.
 
 **DON'T** create `IThing` interfaces "in case" there's a second implementation (see section 5).
 
+**DO** pass collaborators in through `__init__` (dependency injection without a framework).
+[`Bank`](../../src/banking/bank.py) takes its collaborators as keyword arguments,
+`Bank(*, new_uow, clock=utc_now)`, and never builds them itself. The *composition root* builds
+them: a test fixture now, and the FastAPI `lifespan` from CR 09. The unit-of-work factory is a
+`lambda`, not a factory class:
+
+```python
+storage = InMemoryStorage()
+bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))   # clock defaults to utc_now
+```
+
+Coming from Java, this is Spring's constructor injection minus the container: the "wiring" is
+those two lines. The arguments are keyword-only (`*`) because both are zero-argument callables
+that a positional call could swap without anyone noticing. To swap storage (a test fake, say),
+you change that one line.
+
 **DO** group small, closely related classes in one module. Java's one-public-class-per-file rule
 doesn't exist in Python; a module is a unit of related code. Here, all exceptions live in
 `exceptions.py`, while each main domain class still gets its own module.
