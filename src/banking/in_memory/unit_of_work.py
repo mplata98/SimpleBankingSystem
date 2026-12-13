@@ -10,15 +10,18 @@ from typing import Final, Self, override
 from uuid import UUID
 
 from banking.account import Account
+from banking.audit import AuditEntry
 from banking.client import Client
 from banking.idempotency import IdempotencyRecord
 from banking.in_memory.account_repository import InMemoryAccountRepository
+from banking.in_memory.audit_log_repository import InMemoryAuditLogRepository
 from banking.in_memory.client_repository import InMemoryClientRepository
 from banking.in_memory.idempotency_repository import InMemoryIdempotencyRepository
 from banking.in_memory.transaction_repository import InMemoryTransactionRepository
 from banking.in_memory.user_repository import InMemoryUserRepository
 from banking.repositories import (
     AccountRepository,
+    AuditLogRepository,
     ClientRepository,
     IdempotencyRepository,
     TransactionRepository,
@@ -40,6 +43,7 @@ class InMemoryStorage:
     users: dict[UUID, User] = field(default_factory=dict)
     # Keyed by (user ID, idempotency key): keys are scoped per user (CR 12).
     idempotency: dict[tuple[UUID, str], IdempotencyRecord] = field(default_factory=dict)
+    audit_log: dict[UUID, AuditEntry] = field(default_factory=dict)
 
     def apply(self, changes: "InMemoryStorage") -> None:
         """Copy every entry of ``changes`` into this storage.
@@ -52,6 +56,7 @@ class InMemoryStorage:
         self.transactions.update(changes.transactions)
         self.users.update(changes.users)
         self.idempotency.update(changes.idempotency)
+        self.audit_log.update(changes.audit_log)
 
     @override
     def __repr__(self) -> str:
@@ -59,7 +64,7 @@ class InMemoryStorage:
         return (
             f"InMemoryStorage(clients={len(self.clients)}, accounts={len(self.accounts)}, "
             f"transactions={len(self.transactions)}, users={len(self.users)}, "
-            f"idempotency={len(self.idempotency)})"
+            f"idempotency={len(self.idempotency)}, audit_log={len(self.audit_log)})"
         )
 
 
@@ -78,6 +83,7 @@ class InMemoryUnitOfWork:
         self._transactions: InMemoryTransactionRepository | None = None
         self._users: InMemoryUserRepository | None = None
         self._idempotency: InMemoryIdempotencyRepository | None = None
+        self._audit_log: InMemoryAuditLogRepository | None = None
 
     # The properties return the Protocol types, not InMemoryClientRepository: each
     # `return self._clients` is then where mypy checks that the class satisfies its Protocol.
@@ -137,6 +143,17 @@ class InMemoryUnitOfWork:
             raise RuntimeError("Use the repositories inside 'async with uow:'")
         return self._idempotency
 
+    @property
+    def audit_log(self) -> AuditLogRepository:
+        """The audit log, as seen by this unit of work (its staged entries included).
+
+        Raises:
+            RuntimeError: If used outside an ``async with`` block.
+        """
+        if self._audit_log is None:
+            raise RuntimeError("Use the repositories inside 'async with uow:'")
+        return self._audit_log
+
     async def __aenter__(self) -> Self:
         """Start the block with an empty staging area.
 
@@ -163,6 +180,9 @@ class InMemoryUnitOfWork:
         self._idempotency = InMemoryIdempotencyRepository(
             committed=self._storage.idempotency, staged=staging.idempotency
         )
+        self._audit_log = InMemoryAuditLogRepository(
+            committed=self._storage.audit_log, staged=staging.audit_log
+        )
         return self
 
     async def __aexit__(
@@ -188,6 +208,7 @@ class InMemoryUnitOfWork:
             self._transactions = None
             self._users = None
             self._idempotency = None
+            self._audit_log = None
 
     # No __str__ on these infrastructure classes: they have no user-facing text, so str()
     # falls back to __repr__.

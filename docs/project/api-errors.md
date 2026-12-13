@@ -95,7 +95,8 @@ The endpoint is for admins, and you are logged in as a customer. Customers may u
 
 - **Returned by:** `POST /api/v1/clients`, `GET /api/v1/clients`,
   `GET /api/v1/clients/{client_id}`, `PATCH /api/v1/clients/{client_id}`,
-  `POST /api/v1/clients/{client_id}/accounts`, `GET /api/v1/admin/balances`.
+  `POST /api/v1/clients/{client_id}/accounts`, `GET /api/v1/admin/balances`,
+  `GET /api/v1/admin/audit-log`.
 - **Example `detail`:** `This action requires the ADMIN role`
 
 ## 404 Not Found
@@ -234,6 +235,11 @@ the response's field names, not parameter names). Notes on query strings:
   reads as a space, so the value is no longer a valid datetime.
 - An empty `?from=` is an error, not "no bound". Leave the parameter out for no bound.
 - A repeated parameter (`?from=a&from=b`) uses the last value.
+
+For the audit log's `limit` and `offset` query parameters it covers: a `limit` outside 1 to 100,
+a negative `offset`, text that is not a whole number (such as `abc`), and an unknown query
+parameter (a typo such as `limt`). The role is checked first, so a customer gets `403 forbidden`
+instead. A value such as `1.0` is accepted as `1`, and a repeated parameter uses the last value.
 
 This is the only problem with an `errors` list. Each entry has:
 

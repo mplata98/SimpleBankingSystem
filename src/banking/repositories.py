@@ -1,4 +1,4 @@
-"""Storage interfaces (repositories): clients, accounts, the ledger, users, idempotency records.
+"""Storage interfaces (repositories): clients, accounts, ledger, users, idempotency, audit log.
 
 These are ``typing.Protocol`` classes: structural interfaces. An implementation conforms by
 having matching methods, without inheriting from them (no ``implements``). mypy checks the match
@@ -14,6 +14,7 @@ from typing import Protocol
 from uuid import UUID
 
 from banking.account import Account
+from banking.audit import AuditEntry
 from banking.client import Client
 from banking.idempotency import IdempotencyRecord
 from banking.transaction import Transaction
@@ -183,4 +184,30 @@ class IdempotencyRepository(Protocol):
         Raises:
             TypeError: If record is not an IdempotencyRecord.
         """
+        ...
+
+
+class AuditLogRepository(Protocol):
+    """The audit log: append-only, like the ledger. There is deliberately no update or delete."""
+
+    async def append(self, entry: AuditEntry) -> None:
+        """Stage a new entry.
+
+        Raises:
+            TypeError: If entry is not an AuditEntry.
+            ValueError: If an entry with this ID is already in the log.
+        """
+        ...
+
+    async def list_newest_first(self, *, limit: int, offset: int) -> list[AuditEntry]:
+        """Return at most ``limit`` entries after skipping ``offset``, newest first.
+
+        Newest by timestamp; equal timestamps list the later-stored entry first (committed
+        entries in commit order, then this unit of work's staged ones). Expects limit >= 1 and
+        offset >= 0 (Bank checks).
+        """
+        ...
+
+    async def count(self) -> int:
+        """Return the number of entries (this unit of work's staged ones included)."""
         ...

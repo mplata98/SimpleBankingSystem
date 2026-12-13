@@ -205,6 +205,7 @@ Three things a Java developer should know (they hold for Java records too):
 
 - **`frozen=True` is shallow.** It stops `statement.transactions = ...`, but a `list` field could
   still be appended to. That is why `transactions` is a `tuple` (and `Transaction` is frozen).
+  A mapping needs the same care; see "Read-only mappings" below.
 - **`functools.cached_property` needs a `__dict__`**, and a `slots=True` dataclass has none, so
   caching a derived value that way fails. `Statement` uses plain properties: the sums are small,
   and a property can never disagree with the fields ("make the wrong state unrepresentable").
@@ -212,6 +213,41 @@ Three things a Java developer should know (they hold for Java records too):
   holds an `Account`, an entity with identity equality, and every read returns a new copy, so
   two statements of the same account built from two reads are *not* equal. Nothing compares
   statements, so the default is kept; `eq=False` would say it in code.
+
+**Read-only mappings: `MappingProxyType`.** [`AuditEntry`](../../src/banking/audit.py) (CR 13)
+has free-form `details`, a mapping of `str` to `str`. A frozen dataclass holding a plain `dict`
+can't be rebound, but `entry.details["x"] = "y"` would still change it. The standard library's
+[`types.MappingProxyType`](https://docs.python.org/3/library/types.html#types.MappingProxyType)
+is a read-only view of a dict, like Java's `Collections.unmodifiableMap` (with a copy first, it
+is `Map.copyOf`):
+
+```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AuditEntry:
+    ...
+    details: Mapping[str, str] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        details = dict(self.details)  # a copy: the caller's dict can't change the entry later
+        ...
+        # frozen=True blocks self.details = ...; object.__setattr__ is the documented way to
+        # finish initialising a frozen dataclass in __post_init__.
+        object.__setattr__(self, "details", MappingProxyType(details))
+```
+
+- **Copy, then wrap.** A proxy is a *view*: wrapping the caller's dict directly would let the
+  caller change the entry through their own reference.
+- **`field(hash=False)`.** A frozen dataclass gets a generated `__hash__` from its fields. A
+  proxy hashes the dict it wraps (Python 3.12+), and a `dict` is unhashable, so `hash(entry)`
+  would raise `TypeError`. Leaving `details` out of the hash is safe: it still takes part in
+  `==`, and equal objects still have equal hashes, which is the whole `__hash__` contract (the
+  same as Java's `equals` / `hashCode`).
+- **The signature says `Mapping[str, str]`,** the read-only interface from `collections.abc`:
+  callers may pass any mapping, and mypy rejects `entry.details[...] = ...`.
+- A proxy can't be deep-copied or pickled, so `copy.deepcopy(entry)` and
+  `dataclasses.asdict(entry)` raise `TypeError`; nothing here needs either.
+- Python 3.15 adds a built-in `frozendict` ([PEP 814](https://peps.python.org/pep-0814/)), which
+  fits better; this project supports 3.12, so it uses the proxy.
 
 ### `__repr__` vs `__str__`
 
@@ -471,7 +507,9 @@ PasswordHash = NewType("PasswordHash", str)
 def hash_password(password: str) -> PasswordHash:      # the one place that makes one
     return PasswordHash(_HASHER.hash(password))        # at runtime just the str
 
-bank.create_client("Ann", username="ann", password_hash=body.password)   # mypy: error
+bank.create_client(
+    "Ann", username="ann", password_hash=body.password, performed_by=admin.id
+)   # mypy: error (a str is not a PasswordHash)
 ```
 
 In Java you'd write a small wrapper class for this; here `PasswordHash("x")` *is* the string

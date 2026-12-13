@@ -5,6 +5,7 @@ the code talks to the Protocols in ``banking.repositories`` and ``banking.unit_o
 """
 
 from banking.in_memory.account_repository import InMemoryAccountRepository
+from banking.in_memory.audit_log_repository import InMemoryAuditLogRepository
 from banking.in_memory.client_repository import InMemoryClientRepository
 from banking.in_memory.idempotency_repository import InMemoryIdempotencyRepository
 from banking.in_memory.transaction_repository import InMemoryTransactionRepository
@@ -13,6 +14,7 @@ from banking.in_memory.user_repository import InMemoryUserRepository
 
 __all__ = [
     "InMemoryAccountRepository",
+    "InMemoryAuditLogRepository",
     "InMemoryClientRepository",
     "InMemoryIdempotencyRepository",
     "InMemoryStorage",

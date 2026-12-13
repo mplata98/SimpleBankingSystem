@@ -40,13 +40,13 @@ router = APIRouter(
         ErrorCode.VALIDATION_ERROR,
     ),
 )
-async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
+async def create_client(body: ClientCreate, bank: BankDep, admin: AdminDep) -> ClientOut:
     """Register a new client together with its customer login (username and password)."""
     # Argon2 takes tens of milliseconds of CPU on purpose: in a worker thread, the event loop
     # keeps serving other requests meanwhile. Only the hash goes on to Bank.
     password_hash = await asyncio.to_thread(hash_password, body.password.get_secret_value())
     client = await bank.create_client(
-        body.name, username=body.username, password_hash=password_hash
+        body.name, username=body.username, password_hash=password_hash, performed_by=admin.id
     )
     return ClientOut.from_domain(client)
 
@@ -72,9 +72,12 @@ async def get_client(client_id: UUID, bank: BankDep) -> ClientOut:
         ErrorCode.CLIENT_NOT_FOUND, ErrorCode.INVALID_CLIENT_NAME, ErrorCode.VALIDATION_ERROR
     ),
 )
-async def rename_client(client_id: UUID, body: ClientRename, bank: BankDep) -> ClientOut:
+async def rename_client(
+    client_id: UUID, body: ClientRename, bank: BankDep, admin: AdminDep
+) -> ClientOut:
     """Change the client's name; a rejected name keeps the old one."""
-    return ClientOut.from_domain(await bank.rename_client(client_id, body.name))
+    client = await bank.rename_client(client_id, body.name, performed_by=admin.id)
+    return ClientOut.from_domain(client)
 
 
 # No currency_mismatch: the initial balance is built in the account's own currency.

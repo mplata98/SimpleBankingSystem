@@ -325,10 +325,13 @@ def stepping_clock() -> Clock:
     return lambda: FIXED_TIME + timedelta(days=next(days))
 ```
 
-`dated_bank` is a `Bank` with that clock, so in the `dated_account` fixture the opening deposit
-is on day 0, the next deposit on day 1, and so on. Only successful operations call the clock
-(`create_client` never does), so if a later change adds a clock call the dates shift and the
-tests fail loudly. Put a bound **exactly** on an entry's time (`start=day(1)`) to test the
+`dated_bank` is a `Bank` with that clock, so in the `dated_account` fixture the first deposit
+is on day 0, the next deposit on day 1, and so on. Every successful `Bank` call that records
+something calls the clock: money operations for their ledger entries, and since CR 13 the admin
+actions for their audit entries. So `dated_account` creates the client and opens the account
+through the fixed-clock `bank` (the same storage), and only the money operations use
+`dated_bank`. A change that adds a clock call shifts the dates, and the tests fail loudly: that
+is exactly how CR 13 found this. Put a bound **exactly** on an entry's time (`start=day(1)`) to test the
 half-open range's edge: that entry is in the period and must not also count in the opening balance.
 
 When a test uses the **default** clock, don't compare with the current time:

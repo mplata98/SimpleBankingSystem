@@ -46,6 +46,7 @@ def test_api_routes_are_exactly_the_documented_endpoints(app: FastAPI) -> None:
         ("GET", "/api/v1/accounts/{account_id}/statement"),
         ("POST", "/api/v1/transfers"),
         ("GET", "/api/v1/admin/balances"),
+        ("GET", "/api/v1/admin/audit-log"),
     }
 
 
@@ -142,6 +143,7 @@ ADMIN_ROUTES = pytest.mark.parametrize(
         ("PATCH", f"/api/v1/clients/{UNKNOWN_ID}", {"name": "Ben Jones"}),
         ("POST", f"/api/v1/clients/{UNKNOWN_ID}/accounts", {"currency": "USD"}),
         ("GET", "/api/v1/admin/balances", None),
+        ("GET", "/api/v1/admin/audit-log", None),
     ],
     ids=[
         "create-client",
@@ -150,6 +152,7 @@ ADMIN_ROUTES = pytest.mark.parametrize(
         "rename-client",
         "open-account",
         "balances-report",
+        "audit-log",
     ],
 )
 
@@ -164,12 +167,20 @@ async def test_admin_endpoint_called_by_customer_returns_403_forbidden(
     assert response.json()["detail"] == "This action requires the ADMIN role"
 
 
-async def test_admin_endpoint_called_by_customer_with_invalid_body_returns_403_not_422(
-    customer_api: httpx.AsyncClient,
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "/api/v1/clients", {"nmae": 42}),
+        ("GET", "/api/v1/admin/audit-log?limit=0", None),
+    ],
+    ids=["create-client-body", "audit-log-query"],
+)
+async def test_admin_endpoint_called_by_customer_with_invalid_input_returns_403_not_422(
+    customer_api: httpx.AsyncClient, method: str, path: str, body: dict[str, int] | None
 ) -> None:
-    # The role is checked before the body: the schema of an admin endpoint is not reported to
-    # people who may not call it.
-    response = await customer_api.post("/api/v1/clients", json={"nmae": 42})
+    # The role is checked before the body and the query: the schema of an admin endpoint is not
+    # reported to people who may not call it.
+    response = await customer_api.request(method, path, json=body)
 
     assert_problem(response, status=403, code="forbidden")
 

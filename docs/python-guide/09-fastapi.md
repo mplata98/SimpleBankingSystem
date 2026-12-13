@@ -92,11 +92,11 @@ router = APIRouter(
         ErrorCode.VALIDATION_ERROR,
     ),
 )
-async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
+async def create_client(body: ClientCreate, bank: BankDep, admin: AdminDep) -> ClientOut:
     """Register a new client together with its customer login (username and password)."""
     password_hash = await asyncio.to_thread(hash_password, body.password.get_secret_value())
     client = await bank.create_client(
-        body.name, username=body.username, password_hash=password_hash
+        body.name, username=body.username, password_hash=password_hash, performed_by=admin.id
     )
     return ClientOut.from_domain(client)
 
@@ -112,6 +112,8 @@ async def get_client(client_id: UUID, bank: BankDep) -> ClientOut:
 
 - `body: ClientCreate`: a Pydantic model parameter is read from the JSON body and validated.
   Invalid input returns **422** with a detailed error, before your code runs.
+- `admin: AdminDep`: the logged-in admin (section 8). The route passes `admin.id` as
+  `performed_by`, so `Bank` records who registered the client in the audit log (CR 13).
 - `client_id: UUID`: matches `{client_id}` in the path and is converted to a `UUID`; a malformed
   ID returns 422, so `Bank` never sees a string.
 - `-> ClientOut`: the return type is the response schema. FastAPI validates and serialises it,
@@ -207,6 +209,42 @@ async def get_statement(
 - **`extra="forbid"` works for query strings too.** Without it, a typo such as `?form=` would be
   ignored and the full history returned with `200`. It also rejects `?start=`, so the API has
   exactly one spelling per parameter.
+
+**Pagination: a query model with bounds, and an envelope.** The audit log (CR 13),
+`GET /admin/audit-log?limit=&offset=`, uses the same pattern with numeric limits,
+`AuditLogQuery` in [`schemas/audit.py`](../../src/banking/api/schemas/audit.py):
+
+```python
+class AuditLogQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # ?limt=5 is a 422, not a silent default
+
+    limit: int = Field(default=AUDIT_LOG_DEFAULT_LIMIT, ge=1, le=AUDIT_LOG_MAX_LIMIT)
+    offset: int = Field(default=0, ge=0)
+
+
+class AuditLogPageOut(BaseModel):
+    items: list[AuditEntryOut]
+    total: int
+    limit: int
+    offset: int
+
+
+# routes/admin.py
+@router.get("/audit-log", responses=problem_responses(ErrorCode.VALIDATION_ERROR))
+async def audit_log(page: Annotated[AuditLogQuery, Query()], bank: BankDep) -> AuditLogPageOut:
+    return AuditLogPageOut.from_domain(await bank.audit_log(limit=page.limit, offset=page.offset))
+```
+
+- **`ge` / `le`** are Pydantic's "greater or equal" / "less or equal" constraints, like Bean
+  Validation's `@Min` / `@Max`. `?limit=0` or `?limit=101` is a 422 with `loc`
+  `["query", "limit"]`. The bounds are constants in `banking/audit.py`, and `Bank.audit_log`
+  checks them too, because Python callers never pass through this model.
+- **Lax mode:** Pydantic converts query text to `int`, so `?limit=1.0` is accepted as 1, and
+  `?limit=abc` is a 422. A repeated parameter takes the last value. Both are normal FastAPI
+  behaviour.
+- **The response is an envelope, not a bare array.** `GET /clients` returns `[...]`, which
+  can't grow: adding `total` later would break every client. `{"items": [...], "total": 3,
+  "limit": 50, "offset": 0}` says when to stop paging, and new fields can be added safely.
 
 **DO** declare the response type in the return annotation (or `response_model=`), always.
 **DO** set explicit status codes for non-200 success (`201` on create, `204` on delete).

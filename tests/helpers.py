@@ -95,7 +95,7 @@ async def close_in_storage(new_uow: UnitOfWorkFactory, account_id: UUID) -> None
 
 
 async def add_client(bank: Bank, name: str, *, username: str | None = None) -> Client:
-    """Create a client with a customer login whose password is TEST_PASSWORD.
+    """Create a client with a customer login whose password is TEST_PASSWORD, as TEST_USER_ID.
 
     Without a username, a unique one is made up: most tests only need *a* client.
     """
@@ -103,6 +103,7 @@ async def add_client(bank: Bank, name: str, *, username: str | None = None) -> C
         name,
         username=username or f"user.{uuid4().hex[:12]}",
         password_hash=TEST_PASSWORD_HASH,
+        performed_by=TEST_USER_ID,
     )
 
 

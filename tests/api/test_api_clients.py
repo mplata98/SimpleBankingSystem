@@ -7,6 +7,7 @@ import pytest
 from pydantic import SecretStr
 
 from banking.api.schemas.clients import ClientCreate
+from banking.audit import AuditAction
 from banking.bank import Bank
 from banking.user import Role, User
 from helpers import TEST_PASSWORD, UNKNOWN_ID, add_client, assert_problem
@@ -350,3 +351,43 @@ async def test_open_account_with_misspelled_field_returns_422_validation_error(
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"][0]["loc"] == ["body", "initial_balanse"]
+
+
+# The audit log (CR 13): each admin route records the logged-in admin as performed_by.
+
+
+async def test_create_client_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User
+) -> None:
+    response = await api.post("/api/v1/clients", json=client_body())
+
+    [entry] = (await bank.audit_log()).entries
+    assert entry.action is AuditAction.CLIENT_CREATED
+    assert entry.target_id == UUID(response.json()["id"])
+    assert entry.performed_by == admin.id
+
+
+async def test_rename_client_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    await api.patch(f"/api/v1/clients/{client.id}", json={"name": "Ann Jones"})
+
+    renamed, _ = (await bank.audit_log()).entries
+    assert renamed.action is AuditAction.CLIENT_RENAMED
+    assert renamed.target_id == client.id
+    assert renamed.performed_by == admin.id
+
+
+async def test_open_account_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    response = await api.post(f"/api/v1/clients/{client.id}/accounts", json={"currency": "USD"})
+
+    opened, _ = (await bank.audit_log()).entries
+    assert opened.action is AuditAction.ACCOUNT_OPENED
+    assert opened.target_id == UUID(response.json()["id"])
+    assert opened.performed_by == admin.id

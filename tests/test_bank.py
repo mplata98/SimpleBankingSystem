@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from banking.account import Account, AccountStatus
+from banking.audit import AUDIT_LOG_MAX_LIMIT, AuditAction, AuditEntry, AuditLogPage
 from banking.bank import Bank
 from banking.client import Client, ClientStatus
 from banking.exceptions import (
@@ -39,6 +40,7 @@ from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency, Money
 from banking.repositories import (
     AccountRepository,
+    AuditLogRepository,
     ClientRepository,
     IdempotencyRepository,
     TransactionRepository,
@@ -56,6 +58,7 @@ from helpers import (
     FIXED_TIME,
     TEST_PASSWORD_HASH,
     TEST_USER_ID,
+    UNKNOWN_ID,
     SettableClock,
     YieldingUnitOfWork,
     add_client,
@@ -183,6 +186,38 @@ class CrashingClientsUnitOfWork(InMemoryUnitOfWork):
         return CrashingClients()
 
 
+class CrashingClientUpdates:
+    """A ClientRepository that reads normally but whose update() always fails."""
+
+    def __init__(self, inner: ClientRepository) -> None:
+        self._inner: Final = inner
+
+    async def add(self, client: Client) -> None:
+        await self._inner.add(client)
+
+    async def get(self, client_id: UUID) -> Client:
+        return await self._inner.get(client_id)
+
+    async def update(self, client: Client) -> None:
+        raise SimulatedCrashError
+
+    async def list_all(self) -> list[Client]:
+        return await self._inner.list_all()
+
+
+class CrashingClientUpdatesUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork whose client updates fail (reads still work).
+
+    CrashingClients fails on get(), before a rename could log anything; this one fails on the
+    rename's own write, so it shows whether an entry was logged before it.
+    """
+
+    @property
+    @override
+    def clients(self) -> ClientRepository:  # Protocol type: mypy checks the fake
+        return CrashingClientUpdates(super().clients)
+
+
 class CrashingUsers:
     """A UserRepository whose add() always fails."""
 
@@ -203,6 +238,28 @@ class CrashingUsersUnitOfWork(InMemoryUnitOfWork):
     @override
     def users(self) -> UserRepository:  # Protocol type: mypy checks the fake
         return CrashingUsers()
+
+
+class CrashingAuditLog:
+    """An AuditLogRepository whose append() always fails."""
+
+    async def append(self, entry: AuditEntry) -> None:
+        raise SimulatedCrashError
+
+    async def list_newest_first(self, *, limit: int, offset: int) -> list[AuditEntry]:
+        return []
+
+    async def count(self) -> int:
+        return 0
+
+
+class CrashingAuditLogUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork whose audit log fails: after the action's writes were staged."""
+
+    @property
+    @override
+    def audit_log(self) -> AuditLogRepository:  # Protocol type: mypy checks the fake
+        return CrashingAuditLog()
 
 
 # For transfers (CR 07): fail the N-th write of the whole operation, for N = 1 to 4. The counter
@@ -540,9 +597,11 @@ async def test_open_account_stores_no_opening_deposit_when_account_write_fails(
         )
 
     # No account ID exists to query the ledger by, so observe the committed store through its
-    # public summary: the client is there, and no account or orphan ledger entry.
+    # public summary: the client is there, and no account, orphan ledger entry or audit entry
+    # (the one entry is add_client's CLIENT_CREATED).
     assert repr(storage) == (
-        "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1, idempotency=0)"
+        "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1, idempotency=0, "
+        "audit_log=1)"
     )
 
 
@@ -594,7 +653,7 @@ async def test_list_accounts_of_unknown_client_raises_client_not_found(bank: Ban
 async def test_rename_client_changes_name(bank: Bank) -> None:
     client = await add_client(bank, "Ann Smith")
 
-    renamed = await bank.rename_client(client.id, "Ann Jones")
+    renamed = await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
 
     assert renamed.id == client.id
     assert renamed.name == "Ann Jones"
@@ -610,7 +669,7 @@ async def test_rename_client_keeps_old_name_in_existing_transactions(
         client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
     )
 
-    await bank.rename_client(client.id, "Ann Jones")
+    await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
 
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(account.id)
@@ -623,7 +682,7 @@ async def test_rename_unknown_client_raises_client_not_found(bank: Bank) -> None
     unknown_id = uuid4()
 
     with pytest.raises(ClientNotFoundError, match=re.escape(f"Client {unknown_id} not found")):
-        await bank.rename_client(unknown_id, "Ann Jones")
+        await bank.rename_client(unknown_id, "Ann Jones", performed_by=TEST_USER_ID)
 
 
 async def test_rename_client_with_invalid_name_raises_and_keeps_old_name(bank: Bank) -> None:
@@ -632,7 +691,7 @@ async def test_rename_client_with_invalid_name_raises_and_keeps_old_name(bank: B
     with pytest.raises(
         InvalidClientNameError, match=re.escape("Invalid client name: must not be empty")
     ):
-        await bank.rename_client(client.id, "")
+        await bank.rename_client(client.id, "", performed_by=TEST_USER_ID)
 
     loaded = await bank.get_client(client.id)
     assert loaded.name == "Ann Smith"
@@ -670,7 +729,11 @@ async def test_rename_client_with_string_id_raises_type_error(bank: Bank) -> Non
     client = await add_client(bank, "Ann Smith")
 
     with pytest.raises(TypeError, match=re.escape("client_id must be a UUID, not str")):
-        await bank.rename_client(str(client.id), "Ann Jones")  # type: ignore[arg-type]  # runtime guard
+        await bank.rename_client(
+            str(client.id),  # type: ignore[arg-type]  # runtime guard
+            "Ann Jones",
+            performed_by=TEST_USER_ID,
+        )
 
 
 async def test_open_account_with_string_client_id_raises_type_error(bank: Bank) -> None:
@@ -697,7 +760,10 @@ def test_bank_repr_shows_unit_of_work_factory_and_clock(new_uow: UnitOfWorkFacto
 
 async def test_create_client_stores_the_customer_login(bank: Bank) -> None:
     client = await bank.create_client(
-        "Ann Smith", username="Ann.Smith", password_hash=TEST_PASSWORD_HASH
+        "Ann Smith",
+        username="Ann.Smith",
+        password_hash=TEST_PASSWORD_HASH,
+        performed_by=TEST_USER_ID,
     )
 
     user = await bank.get_user_by_username("ann.smith")
@@ -726,7 +792,8 @@ async def test_create_client_with_invalid_username_raises_and_stores_nothing(
         await add_client(bank, "Ann Smith", username="ann smith")
 
     assert repr(storage) == (
-        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0)"
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0, "
+        "audit_log=0)"
     )
 
 
@@ -745,7 +812,8 @@ async def test_create_client_stores_nothing_when_a_write_fails(
 
     # Neither a client without a login nor a login without a client.
     assert repr(storage) == (
-        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0)"
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0, "
+        "audit_log=0)"
     )
 
 
@@ -897,7 +965,7 @@ async def test_deposit_returns_transaction_and_increases_balance(
 async def test_deposit_records_clients_current_name(
     bank: Bank, opened_account: Account, admin: User
 ) -> None:
-    await bank.rename_client(opened_account.client_id, "Ann Jones")
+    await bank.rename_client(opened_account.client_id, "Ann Jones", performed_by=TEST_USER_ID)
 
     transaction = await bank.deposit(opened_account.id, usd("10.00"), actor=admin)
 
@@ -1415,6 +1483,37 @@ async def test_open_account_with_string_performed_by_raises_type_error(
     assert await bank.list_accounts(client.id) == []
 
 
+async def test_create_client_with_string_performed_by_raises_type_error(
+    bank: Bank, storage: InMemoryStorage
+) -> None:
+    with pytest.raises(TypeError, match=re.escape("performed_by must be a UUID, not str")):
+        await bank.create_client(
+            "Ann Smith",
+            username="ann.smith",
+            password_hash=TEST_PASSWORD_HASH,
+            performed_by=str(TEST_USER_ID),  # type: ignore[arg-type]  # runtime guard
+        )
+
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0, "
+        "audit_log=0)"
+    )
+
+
+async def test_rename_client_with_string_performed_by_raises_type_error(bank: Bank) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    with pytest.raises(TypeError, match=re.escape("performed_by must be a UUID, not str")):
+        await bank.rename_client(
+            client.id,
+            "Ann Jones",
+            performed_by=str(TEST_USER_ID),  # type: ignore[arg-type]  # runtime guard
+        )
+
+    loaded = await bank.get_client(client.id)
+    assert loaded.name == "Ann Smith"
+
+
 # Transfers (CR 07). The sender is `opened_account` (Ann Smith), the receiver
 # `opened_other_account` (Ben Jones), both from conftest; both start with 100.00 USD.
 
@@ -1738,16 +1837,19 @@ def dated_bank(new_uow: UnitOfWorkFactory, stepping_clock: Clock) -> Bank:
 
 
 @pytest.fixture
-async def dated_account(dated_bank: Bank, admin: User) -> Account:
-    """Ann Smith's USD account with one entry per day (only operations call the clock).
+async def dated_account(bank: Bank, dated_bank: Bank, admin: User) -> Account:
+    """Ann Smith's USD account with one ledger entry per day.
 
-    Day 0: opened with 100.00; day 1: deposit 50.00; day 2: withdraw 30.00; day 3: deposit
-    20.00. Balance 140.00.
+    Created and opened empty through ``bank`` (fixed clock): admin actions call the clock too,
+    for their audit entries (CR 13), so only money operations go through ``dated_bank``.
+    Day 0: deposit 100.00; day 1: deposit 50.00; day 2: withdraw 30.00; day 3: deposit 20.00.
+    Balance 140.00.
     """
-    client = await add_client(dated_bank, "Ann Smith")
-    account = await dated_bank.open_account(
-        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    client = await add_client(bank, "Ann Smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
     )
+    await dated_bank.deposit(account.id, usd("100.00"), actor=admin)
     await dated_bank.deposit(account.id, usd("50.00"), actor=admin)
     await dated_bank.withdraw(account.id, usd("30.00"), actor=admin)
     await dated_bank.deposit(account.id, usd("20.00"), actor=admin)
@@ -2743,3 +2845,325 @@ async def test_concurrent_transfers_with_one_key_move_money_once(
     }
     assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("90.00")
     assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("110.00")
+
+
+# The audit log (CR 13). Each admin action stages its entry in its own unit of work, so the
+# action and the entry are stored together or not at all. Entries made by the arrangement
+# (add_client logs CLIENT_CREATED) are part of what the tests expect.
+
+
+async def audit_entries(new_uow: UnitOfWorkFactory) -> list[AuditEntry]:
+    """The committed audit log, newest first (all of it: these tests store only a few)."""
+    async with new_uow() as uow:
+        return await uow.audit_log.list_newest_first(limit=AUDIT_LOG_MAX_LIMIT, offset=0)
+
+
+async def test_create_client_logs_client_created_with_the_login_id(
+    bank: Bank, new_uow: UnitOfWorkFactory
+) -> None:
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+
+    [entry] = await audit_entries(new_uow)
+    user = await bank.get_user_by_username("ann.smith")
+    assert entry.action is AuditAction.CLIENT_CREATED
+    assert entry.target_id == client.id
+    assert entry.performed_by == TEST_USER_ID
+    assert entry.details == {"user_id": str(user.id)}
+
+
+async def test_rename_client_logs_client_renamed(bank: Bank, new_uow: UnitOfWorkFactory) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+    renamed, created = await audit_entries(new_uow)  # equal times: the later-stored first
+    assert renamed.action is AuditAction.CLIENT_RENAMED
+    assert renamed.target_id == client.id
+    assert renamed.performed_by == TEST_USER_ID
+    assert renamed.details == {}  # no old or new name: the log holds no personal data
+    assert created.action is AuditAction.CLIENT_CREATED
+
+
+async def test_open_account_logs_account_opened_with_client_and_currency(
+    bank: Bank, new_uow: UnitOfWorkFactory
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+
+    opened, _ = await audit_entries(new_uow)
+    assert opened.action is AuditAction.ACCOUNT_OPENED
+    assert opened.target_id == account.id
+    assert opened.performed_by == TEST_USER_ID
+    # No initial balance: the opening DEPOSIT is a money operation, already in the ledger.
+    assert opened.details == {"client_id": str(client.id), "currency": "USD"}
+
+
+async def test_audit_entry_records_performed_by_and_the_bank_clock(
+    settable_bank: Bank, clock: SettableClock, new_uow: UnitOfWorkFactory
+) -> None:
+    admin_id = uuid4()
+    clock.now = FIXED_TIME + timedelta(days=3)
+
+    await settable_bank.create_client(
+        "Ann Smith",
+        username="ann.smith",
+        password_hash=TEST_PASSWORD_HASH,
+        performed_by=admin_id,
+    )
+
+    [entry] = await audit_entries(new_uow)
+    assert entry.performed_by == admin_id
+    assert entry.timestamp == FIXED_TIME + timedelta(days=3)
+
+
+# Atomicity, the audit write fails: the action staged before it is discarded too. This catches
+# a Bank that logs in a second unit of work *after* the action's.
+
+
+async def test_create_client_stores_nothing_when_audit_write_fails(
+    storage: InMemoryStorage,
+) -> None:
+    crashing_bank = Bank(new_uow=lambda: CrashingAuditLogUnitOfWork(storage), clock=fixed_clock)
+
+    with pytest.raises(SimulatedCrashError):
+        await add_client(crashing_bank, "Ann Smith")
+
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0, "
+        "audit_log=0)"
+    )
+
+
+async def test_rename_client_keeps_old_name_when_audit_write_fails(
+    bank: Bank, storage: InMemoryStorage
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+    crashing_bank = Bank(new_uow=lambda: CrashingAuditLogUnitOfWork(storage), clock=fixed_clock)
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+    loaded = await bank.get_client(client.id)
+    assert loaded.name == "Ann Smith"
+
+
+async def test_open_account_stores_nothing_when_audit_write_fails(
+    bank: Bank, storage: InMemoryStorage
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+    crashing_bank = Bank(new_uow=lambda: CrashingAuditLogUnitOfWork(storage), clock=fixed_clock)
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.open_account(
+            client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+        )
+
+    # No account and no opening deposit; the one entry is add_client's CLIENT_CREATED.
+    assert repr(storage) == (
+        "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1, idempotency=0, "
+        "audit_log=1)"
+    )
+
+
+# Atomicity, the action's own write fails: no entry is stored. This catches a Bank that logs in
+# a second unit of work *before* the action's. (create_client and open_account have these tests
+# above: test_create_client_stores_nothing_when_a_write_fails and
+# test_open_account_stores_no_opening_deposit_when_account_write_fails.)
+
+
+async def test_rename_client_logs_nothing_when_client_update_fails(
+    bank: Bank, storage: InMemoryStorage
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+    crashing_bank = Bank(
+        new_uow=lambda: CrashingClientUpdatesUnitOfWork(storage), clock=fixed_clock
+    )
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+    # The one entry is add_client's CLIENT_CREATED.
+    assert repr(storage) == (
+        "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1, idempotency=0, "
+        "audit_log=1)"
+    )
+
+
+# A rejected action raises before its unit of work commits, so its entry is discarded with it.
+type _AdminAction = Callable[[Bank, Client], Awaitable[object]]
+
+
+@pytest.mark.parametrize(
+    ("action", "error"),
+    [
+        (lambda bank, _: add_client(bank, "   "), InvalidClientNameError),
+        (lambda bank, _: add_client(bank, "Ann Jones", username="ann.smith"), UsernameTakenError),
+        (
+            lambda bank, client: bank.rename_client(client.id, "", performed_by=TEST_USER_ID),
+            InvalidClientNameError,
+        ),
+        (
+            lambda bank, _: bank.rename_client(UNKNOWN_ID, "Ann Jones", performed_by=TEST_USER_ID),
+            ClientNotFoundError,
+        ),
+        (
+            lambda bank, _: bank.open_account(
+                UNKNOWN_ID, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+            ),
+            ClientNotFoundError,
+        ),
+        (
+            lambda bank, client: bank.open_account(
+                client.id, Currency.USD, usd("-1.00"), performed_by=TEST_USER_ID
+            ),
+            InvalidAmountError,
+        ),
+    ],
+    ids=[
+        "create-invalid-name",
+        "create-taken-username",
+        "rename-invalid-name",
+        "rename-unknown-client",
+        "open-unknown-client",
+        "open-negative-balance",
+    ],
+)
+async def test_rejected_admin_action_logs_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory, action: _AdminAction, error: type[Exception]
+) -> None:
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+
+    with pytest.raises(error):
+        await action(bank, client)
+
+    [entry] = await audit_entries(new_uow)  # only the arrangement's own entry
+    assert entry.action is AuditAction.CLIENT_CREATED
+
+
+async def test_concurrent_admin_actions_lose_no_audit_entry(
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    # racing_bank pauses before each commit, so all ten renames are in flight at once.
+    await asyncio.gather(
+        *(
+            racing_bank.rename_client(client.id, f"Ann Smith {n}", performed_by=TEST_USER_ID)
+            for n in range(10)
+        )
+    )
+
+    entries = await audit_entries(new_uow)
+    assert Counter(entry.action for entry in entries) == {
+        AuditAction.CLIENT_CREATED: 1,
+        AuditAction.CLIENT_RENAMED: 10,
+    }
+
+
+@pytest.mark.parametrize("personal", ["Ann Smith", "Ann Jones", "ann.smith"])
+async def test_audit_log_holds_no_personal_data(bank: Bank, personal: str) -> None:
+    # The log is append-only, so a hard close (CR 15) could not erase a name from it. The
+    # page's generated repr includes every entry's repr, and so every details value.
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+    page = await bank.audit_log()
+
+    assert personal not in repr(page)
+
+
+async def test_money_operations_add_no_audit_entries(
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
+) -> None:
+    before = await bank.audit_log()  # two CLIENT_CREATED and two ACCOUNT_OPENED
+
+    await bank.deposit(opened_account.id, usd("10.00"), actor=admin)
+    await bank.withdraw(opened_account.id, usd("10.00"), actor=admin)
+    await bank.transfer(opened_account.id, opened_other_account.id, usd("10.00"), actor=admin)
+
+    after = await bank.audit_log()
+    assert before.total == 4
+    assert after == before  # the ledger records money operations, with performed_by
+
+
+# Reading the log: Bank.audit_log() returns one page, newest first, with the total.
+
+
+async def add_three_entries(bank: Bank, clock: SettableClock) -> None:
+    """CLIENT_CREATED at hour 1, ACCOUNT_OPENED at hour 2, CLIENT_RENAMED at hour 3."""
+    clock.now = FIXED_TIME + timedelta(hours=1)
+    client = await add_client(bank, "Ann Smith")
+    clock.now = FIXED_TIME + timedelta(hours=2)
+    await bank.open_account(client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID)
+    clock.now = FIXED_TIME + timedelta(hours=3)
+    await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+
+async def test_audit_log_lists_entries_newest_first(
+    settable_bank: Bank, clock: SettableClock
+) -> None:
+    await add_three_entries(settable_bank, clock)
+
+    page = await settable_bank.audit_log()
+
+    assert [entry.action for entry in page.entries] == [
+        AuditAction.CLIENT_RENAMED,
+        AuditAction.ACCOUNT_OPENED,
+        AuditAction.CLIENT_CREATED,
+    ]
+    assert [entry.timestamp for entry in page.entries] == [
+        FIXED_TIME + timedelta(hours=3),
+        FIXED_TIME + timedelta(hours=2),
+        FIXED_TIME + timedelta(hours=1),
+    ]
+
+
+async def test_audit_log_pages_with_limit_and_offset(
+    settable_bank: Bank, clock: SettableClock
+) -> None:
+    await add_three_entries(settable_bank, clock)
+
+    page = await settable_bank.audit_log(limit=1, offset=1)
+
+    assert [entry.action for entry in page.entries] == [AuditAction.ACCOUNT_OPENED]
+    assert page.limit == 1
+    assert page.offset == 1
+
+
+async def test_audit_log_total_counts_every_entry(
+    settable_bank: Bank, clock: SettableClock
+) -> None:
+    await add_three_entries(settable_bank, clock)
+
+    page = await settable_bank.audit_log(limit=2)
+
+    assert len(page.entries) == 2
+    assert page.total == 3  # the whole log, not the page
+
+
+async def test_audit_log_of_a_new_bank_is_empty(bank: Bank) -> None:
+    page = await bank.audit_log()
+
+    assert page == AuditLogPage(entries=(), total=0, limit=50, offset=0)
+
+
+@pytest.mark.parametrize(
+    ("page", "error", "message"),
+    [
+        ({"limit": 0}, ValueError, "limit must be between 1 and 100, got 0"),
+        ({"limit": 101}, ValueError, "limit must be between 1 and 100, got 101"),
+        ({"limit": True}, TypeError, "limit must be an int, not bool"),
+        ({"limit": "5"}, TypeError, "limit must be an int, not str"),
+        ({"offset": -1}, ValueError, "offset must not be negative, got -1"),
+        ({"offset": 1.0}, TypeError, "offset must be an int, not float"),
+    ],
+    ids=["limit-0", "limit-101", "limit-True", "limit-str", "offset-negative", "offset-float"],
+)
+async def test_audit_log_with_invalid_page_raises(
+    bank: Bank, page: dict[str, object], error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        await bank.audit_log(**page)  # type: ignore[arg-type]  # runtime guard

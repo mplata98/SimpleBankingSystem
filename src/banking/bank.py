@@ -11,6 +11,13 @@ from typing import Final, Protocol, override
 from uuid import UUID
 
 from banking.account import Account
+from banking.audit import (
+    AUDIT_LOG_DEFAULT_LIMIT,
+    AUDIT_LOG_MAX_LIMIT,
+    AuditAction,
+    AuditEntry,
+    AuditLogPage,
+)
 from banking.client import Client
 from banking.exceptions import (
     AccountNotFoundError,
@@ -89,8 +96,13 @@ class Bank:
     Authorization (CR 11) is split. The account methods take the acting user (``actor``) and
     check that they may operate the account: an admin any account, a customer only their own.
     "Not yours" raises the same AccountNotFoundError as an unknown ID. The admin methods
-    (create_client, rename_client, open_account, list_clients, get_client, balances_report)
-    check no role: the API guards their endpoints with the admin role.
+    (create_client, rename_client, open_account, list_clients, get_client, balances_report,
+    audit_log) check no role: the API guards their endpoints with the admin role.
+
+    Audit log (CR 13): create_client, rename_client and open_account take performed_by, the
+    admin's user ID, and stage an AuditEntry in the action's own unit of work, so the action
+    and its entry are stored together or not at all. Money operations are not audited: the
+    ledger records them with performed_by. audit_log() reads the log, newest first.
 
     Idempotency (CR 12): deposit, withdraw and transfer take an optional idempotency_key. A
     keyed operation claims (actor, key) before taking the account locks, and releases it after
@@ -119,20 +131,24 @@ class Bank:
         self._keys_in_flight: Final[set[tuple[UUID, str]]] = set()
 
     async def create_client(
-        self, name: str, *, username: str, password_hash: PasswordHash
+        self, name: str, *, username: str, password_hash: PasswordHash, performed_by: UUID
     ) -> Client:
         """Register a client together with its customer login, in one unit of work.
 
-        Both are stored, or neither: a taken username stores no client. The name is checked
-        before the username.
+        Both are stored, or neither: a taken username stores no client. performed_by is the
+        admin who registers the client; a CLIENT_CREATED audit entry records it, in the same
+        unit of work. performed_by is checked first, then the name, then the username.
 
         Raises:
-            TypeError: If name or username is not a str, or password_hash is not a str.
-            ValueError: If password_hash is empty.
+            TypeError: If performed_by is not a UUID, name or username is not a str, or
+                password_hash is not a str.
+            ValueError: If password_hash is empty, or the clock does not return a UTC
+                datetime (nothing is stored).
             InvalidClientNameError: If name is empty after stripping or too long.
             InvalidUsernameError: If username breaks the username rules.
             UsernameTakenError: If another user already has this username.
         """
+        _require_uuid(performed_by, "performed_by")
         # Validate first, outside the unit of work: if either is invalid, nothing was started.
         client = Client(name)
         user = User(
@@ -142,6 +158,13 @@ class Bank:
         async with self._users_lock, self._new_uow() as uow:
             await uow.clients.add(client)  # stores a deep copy
             await uow.users.add(user)  # UsernameTakenError: the client is not stored either
+            await self._audit(
+                uow,
+                AuditAction.CLIENT_CREATED,
+                target_id=client.id,
+                performed_by=performed_by,
+                details={"user_id": str(user.id)},  # the login's ID, never its username
+            )
         # Committed when the block exited. Returning our own object is safe: storage has a copy.
         return client
 
@@ -177,22 +200,34 @@ class Bank:
         async with self._new_uow() as uow:
             return await uow.clients.list_all()
 
-    async def rename_client(self, client_id: UUID, new_name: str) -> Client:
+    async def rename_client(self, client_id: UUID, new_name: str, *, performed_by: UUID) -> Client:
         """Change the client's name and return the client.
 
         Transactions recorded earlier keep the old name (their client_name is a snapshot).
+        performed_by is the admin who renames the client; a CLIENT_RENAMED audit entry records
+        it, in the same unit of work.
 
         Raises:
-            TypeError: If client_id is not a UUID, or new_name is not a str.
+            TypeError: If client_id or performed_by is not a UUID, or new_name is not a str.
+            ValueError: If the clock does not return a UTC datetime (the old name is kept).
             ClientNotFoundError: If no client has this ID.
             InvalidClientNameError: If new_name is empty after stripping or too long. The old
                 name is kept.
         """
         _require_uuid(client_id, "client_id")
+        _require_uuid(performed_by, "performed_by")
         async with self._new_uow() as uow:
             client = await uow.clients.get(client_id)  # a private copy
-            client.rename(new_name)  # may raise: nothing is staged yet
+            client.rename(new_name)  # may raise: nothing is staged yet, so nothing is logged
             await uow.clients.update(client)
+            # No names in details: the log is append-only and CR 15 must be able to forget them.
+            await self._audit(
+                uow,
+                AuditAction.CLIENT_RENAMED,
+                target_id=client.id,
+                performed_by=performed_by,
+                details={},
+            )
         return client
 
     async def get_user(self, user_id: UUID) -> User:
@@ -231,7 +266,8 @@ class Bank:
         """Open an account for the client and return it.
 
         A positive initial balance is recorded as an opening DEPOSIT, stored in the same unit of
-        work as the account; performed_by is the user who opened it (an admin). The client is
+        work as the account; performed_by is the user who opened it (an admin). An
+        ACCOUNT_OPENED audit entry is stored in that unit of work too. The client is
         looked up before the currency and initial balance are checked, so an unknown client is
         reported first.
 
@@ -255,6 +291,14 @@ class Bank:
             await uow.accounts.add(account)
             if opening is not None:  # None for a zero initial balance
                 await uow.transactions.append(opening)
+            # No amount: the opening DEPOSIT is a money operation, already in the ledger.
+            await self._audit(
+                uow,
+                AuditAction.ACCOUNT_OPENED,
+                target_id=account.id,
+                performed_by=performed_by,
+                details={"client_id": str(client.id), "currency": account.currency.value},
+            )
         return account
 
     async def get_account(self, account_id: UUID, *, actor: User) -> Account:
@@ -564,6 +608,23 @@ class Bank:
             ]
         return BalancesReport(clients=tuple(entries))
 
+    async def audit_log(
+        self, *, limit: int = AUDIT_LOG_DEFAULT_LIMIT, offset: int = 0
+    ) -> AuditLogPage:
+        """Return one page of the audit log, newest first, with the total number of entries.
+
+        Equal timestamps list the later-stored entry first.
+
+        Raises:
+            TypeError: If limit or offset is not an int (a bool is rejected too).
+            ValueError: If limit is not between 1 and AUDIT_LOG_MAX_LIMIT, or offset is negative.
+        """
+        _require_page(limit, offset)
+        async with self._new_uow() as uow:  # one block: the page and the total agree
+            entries = await uow.audit_log.list_newest_first(limit=limit, offset=offset)
+            total = await uow.audit_log.count()
+        return AuditLogPage(entries=tuple(entries), total=total, limit=limit, offset=offset)
+
     async def _require_accessible(
         self, actor: User, account_id: UUID, *, receiver_id: UUID | None = None
     ) -> None:
@@ -634,6 +695,28 @@ class Bank:
         )
         await uow.idempotency.save(record)
 
+    async def _audit(
+        self,
+        uow: UnitOfWork,
+        action: AuditAction,
+        *,
+        target_id: UUID,
+        performed_by: UUID,
+        details: Mapping[str, str],
+    ) -> None:
+        """Stage the action's entry in the action's own unit of work: logged with it, or not at all.
+
+        Called last in the block, after the action's own writes, like _remember.
+        """
+        entry = AuditEntry(
+            timestamp=self._clock(),
+            performed_by=performed_by,
+            action=action,
+            target_id=target_id,
+            details=details,
+        )
+        await uow.audit_log.append(entry)
+
     def _lock_for(self, account_id: UUID) -> asyncio.Lock:
         """Return the account's lock, creating it on first use.
 
@@ -653,6 +736,21 @@ def _require_uuid(value: UUID, name: str) -> None:
     """Raise TypeError if ``value`` is not a UUID (guards untyped callers: JSON, REPL)."""
     if not isinstance(value, UUID):
         raise TypeError(f"{name} must be a UUID, not {type(value).__name__}")
+
+
+def _require_page(limit: int, offset: int) -> None:
+    """Raise unless limit is 1 to AUDIT_LOG_MAX_LIMIT and offset is 0 or more, both ints.
+
+    Python callers bypass the API's query model, so Bank checks the same rules.
+    """
+    for name, value in (("limit", limit), ("offset", offset)):
+        # bool is a subclass of int: without the first check, True would be a limit of 1.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an int, not {type(value).__name__}")
+    if not 1 <= limit <= AUDIT_LOG_MAX_LIMIT:
+        raise ValueError(f"limit must be between 1 and {AUDIT_LOG_MAX_LIMIT}, got {limit}")
+    if offset < 0:
+        raise ValueError(f"offset must not be negative, got {offset}")
 
 
 def _require_user(actor: User) -> None:

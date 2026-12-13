@@ -8,11 +8,13 @@ import pytest
 
 import banking.in_memory
 from banking.account import Account
+from banking.audit import AuditAction, AuditEntry
 from banking.client import Client
 from banking.exceptions import UserNotFoundError
 from banking.idempotency import IDEMPOTENCY_KEY_TTL, IdempotencyRecord, request_fingerprint
 from banking.in_memory import (
     InMemoryAccountRepository,
+    InMemoryAuditLogRepository,
     InMemoryClientRepository,
     InMemoryIdempotencyRepository,
     InMemoryStorage,
@@ -154,7 +156,9 @@ async def test_entering_an_active_unit_of_work_raises_runtime_error(
                 pass
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users", "idempotency"])
+@pytest.mark.parametrize(
+    "name", ["clients", "accounts", "transactions", "users", "idempotency", "audit_log"]
+)
 def test_repositories_before_entering_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -164,7 +168,9 @@ def test_repositories_before_entering_raise_runtime_error(
         getattr(uow, name)
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users", "idempotency"])
+@pytest.mark.parametrize(
+    "name", ["clients", "accounts", "transactions", "users", "idempotency", "audit_log"]
+)
 async def test_repositories_after_exit_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -245,7 +251,8 @@ async def test_storage_repr_shows_counts_not_contents(
 
     # Counts only: client names are personal data, and reprs end up in logs.
     assert repr(storage) == (
-        "InMemoryStorage(clients=1, accounts=1, transactions=0, users=0, idempotency=0)"
+        "InMemoryStorage(clients=1, accounts=1, transactions=0, users=0, idempotency=0, "
+        "audit_log=0)"
     )
 
 
@@ -280,7 +287,8 @@ async def test_storage_repr_counts_users(
 
     # A count, never usernames: they are personal data.
     assert repr(storage) == (
-        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=1, idempotency=0)"
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=1, idempotency=0, "
+        "audit_log=0)"
     )
 
 
@@ -332,7 +340,58 @@ async def test_storage_repr_counts_idempotency_records(
 
     # A count, never keys.
     assert repr(storage) == (
-        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=1)"
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=1, "
+        "audit_log=0)"
+    )
+
+
+# Audit entries (CR 13): staged and committed like every other write.
+
+
+def renamed_entry() -> AuditEntry:
+    """A CLIENT_RENAMED entry by TEST_USER_ID on a placeholder target."""
+    return AuditEntry(
+        timestamp=FIXED_TIME,
+        performed_by=TEST_USER_ID,
+        action=AuditAction.CLIENT_RENAMED,
+        target_id=uuid4(),
+    )
+
+
+async def test_audit_entries_are_committed_on_normal_exit(new_uow: UnitOfWorkFactory) -> None:
+    entry = renamed_entry()
+    async with new_uow() as uow:
+        await uow.audit_log.append(entry)
+
+    async with new_uow() as uow:
+        listed = await uow.audit_log.list_newest_first(limit=10, offset=0)
+    assert listed == [entry]
+
+
+async def test_audit_entries_are_discarded_on_error(new_uow: UnitOfWorkFactory) -> None:
+    async def append_then_crash() -> None:
+        async with new_uow() as uow:
+            await uow.audit_log.append(renamed_entry())
+            raise SimulatedCrashError
+
+    with pytest.raises(SimulatedCrashError):
+        await append_then_crash()
+
+    async with new_uow() as uow:
+        total = await uow.audit_log.count()
+    assert total == 0
+
+
+async def test_storage_repr_counts_audit_entries(
+    storage: InMemoryStorage, new_uow: UnitOfWorkFactory
+) -> None:
+    async with new_uow() as uow:
+        await uow.audit_log.append(renamed_entry())
+
+    # A count, never contents.
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0, "
+        "audit_log=1)"
     )
 
 
@@ -352,6 +411,7 @@ def test_in_memory_names_are_importable_from_subpackage() -> None:
     # declares exactly which names form the subpackage's public API.
     assert set(banking.in_memory.__all__) == {
         InMemoryAccountRepository.__name__,
+        InMemoryAuditLogRepository.__name__,
         InMemoryClientRepository.__name__,
         InMemoryIdempotencyRepository.__name__,
         InMemoryStorage.__name__,

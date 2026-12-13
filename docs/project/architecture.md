@@ -4,8 +4,8 @@
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
 > accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
 > reports), CR 09 (API foundation, errors and client endpoints), CR 10 (API for money
-> operations, statements and reports), CR 11 (authentication and roles) and CR 12 (idempotency
-> keys) are implemented; the rest is planned.
+> operations, statements and reports), CR 11 (authentication and roles), CR 12 (idempotency
+> keys) and CR 13 (admin audit log) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -51,10 +51,10 @@ src/banking/
 ├── report.py                # BalancesReport + ClientBalances read models             [sync]
 ├── user.py                  # User (login), Role, PasswordHash (NewType), USERNAME_PATTERN [sync]
 ├── idempotency.py           # IdempotencyRecord, request_fingerprint(), key pattern, TTL [sync]
-├── audit.py                 # AuditEntry + AuditAction                                [sync]
+├── audit.py                 # AuditEntry, AuditAction, AuditLogPage, page limits      [sync]
 ├── repositories.py          # async Protocols: ClientRepository, AccountRepository,
 │                            #   TransactionRepository (the ledger), UserRepository,
-│                            #   IdempotencyRepository                                  [async]
+│                            #   IdempotencyRepository, AuditLogRepository              [async]
 ├── unit_of_work.py          # UnitOfWork Protocol + UnitOfWorkFactory alias           [async]
 ├── in_memory/               # dict-backed implementations                             [async]
 │   ├── client_repository.py       # InMemoryClientRepository
@@ -62,6 +62,7 @@ src/banking/
 │   ├── transaction_repository.py  # InMemoryTransactionRepository
 │   ├── user_repository.py         # InMemoryUserRepository
 │   ├── idempotency_repository.py  # InMemoryIdempotencyRepository
+│   ├── audit_log_repository.py    # InMemoryAuditLogRepository
 │   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
 ├── bank.py                  # Bank: async service, account locks, users lock, key claims [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
@@ -78,7 +79,7 @@ src/banking/
     │   ├── clients.py       # /clients: create, list, get, rename, open an account (admin)
     │   ├── accounts.py      # /accounts: get an account, deposit, withdraw, statement
     │   ├── transfers.py     # /transfers: move money between two accounts
-    │   └── admin.py         # /admin: balances report (admin)
+    │   └── admin.py         # /admin: balances report, audit log (admin)
     └── schemas/             # Pydantic schemas, grouped per resource
         ├── problems.py      # ErrorCode (StrEnum), FieldError, Problem
         ├── auth.py          # TokenOut
@@ -89,7 +90,8 @@ src/banking/
         ├── transactions.py  # TransactionOut
         ├── transfers.py     # TransferCreate
         ├── statements.py    # UtcBound, StatementQuery, StatementOut
-        └── reports.py       # ClientBalancesOut, BalancesReportOut
+        ├── reports.py       # ClientBalancesOut, BalancesReportOut
+        └── audit.py         # AuditLogQuery, AuditEntryOut, AuditLogPageOut
 ```
 
 ## Domain model
@@ -335,18 +337,20 @@ Details (implemented in `bank.py`, CR 05):
   required keyword-only **`actor: User`**: `Bank` checks the actor may operate the account and
   records `actor.id` as `performed_by`, from one argument, so a caller can't authorize one user
   and record another. `open_account` takes a required keyword-only **`performed_by: UUID`** (the
-  admin who opens it, recorded on the opening `DEPOSIT`). `create_client` and `rename_client`
-  record nothing about who acted until CR 13's audit log.
+  admin who opens it, recorded on the opening `DEPOSIT`). Since CR 13, `create_client` and
+  `rename_client` take a required keyword-only `performed_by: UUID` too, and all three record
+  it in their audit entry (see [Storage](#storage-repositories-ledger-and-unit-of-work)). A
+  `UUID`, not `actor: User`: `Bank` authorizes nothing with it, so it only needs the ID.
 - **Ownership: "not yours" is "not found", in one place.** The module-level
   `_require_access(actor, account)` raises `AccountNotFoundError(account.id)`, the exact
   exception and message of an unknown ID, unless `actor.can_operate(account)`. `get_account` and
   `statement` call it right after their lookup; the money methods call it inside
   `_require_accessible` before any lock (see [Concurrency](#concurrency)). `Bank` never checks
   *roles* for its admin methods (`create_client`, `rename_client`, `open_account`,
-  `list_clients`, `get_client`, `balances_report`): the API guards their endpoints with
-  `require_admin`.
-- **Users (CR 11).** `create_client(name, *, username, password_hash)` builds the `Client` (name
-  checked first) and its customer `User`, and stores both in **one** unit of work: a taken
+  `list_clients`, `get_client`, `balances_report`, `audit_log`): the API guards their endpoints
+  with `require_admin`.
+- **Users (CR 11).** `create_client(name, *, username, password_hash, performed_by)` builds the
+  `Client` (`performed_by`'s type checked first, then the name) and its customer `User`, and stores both in **one** unit of work: a taken
   username (`UsernameTakenError`) stores no client either. `create_admin(username,
   password_hash)` stores an admin (the lifespan creates the first one). `get_user(user_id)` and
   `get_user_by_username(username)`; the latter applies `USERNAME_PATTERN` first and only ever
@@ -361,7 +365,7 @@ Details (implemented in `bank.py`, CR 05):
   or the new name, both correct at that moment. The locks of `deposit` / `withdraw` are under
   [Concurrency](#concurrency).
 - **Reads (CR 08):** `statement` and `balances_report` each read everything in **one** unit of
-  work and take **no lock**. A reader can't see half an operation, because a commit is three
+  work and take **no lock**. A reader can't see half an operation, because a commit is a few
   `dict.update` calls with no `await`. Strictly, the in-memory unit of work reads committed data
   live (a `ChainMap`), which is "read committed", not a snapshot; it acts as a snapshot only
   because no repository `await` ever suspends, so the whole block runs without another task in
@@ -377,9 +381,9 @@ here. Its value in this project is learning the patterns in a codebase small eno
 
 - Repositories: clients, accounts, **transactions (the ledger)**, users, idempotency keys, audit log.
   CR 04 adds the first three as async `Protocol`s in `repositories.py`, with dict-backed
-  implementations in `in_memory/`; CR 11 adds users, CR 12 idempotency records. Audit comes with
-  CR 13.
-- The ledger is **append-only**: no updates or deletes, ever. Transactions are linked to accounts
+  implementations in `in_memory/`; CR 11 adds users, CR 12 idempotency records, CR 13 the audit
+  log.
+- The ledger and the audit log are **append-only**: no updates or deletes, ever. Transactions are linked to accounts
   by ID, and are not an attribute of `Account`.
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
   block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
@@ -390,7 +394,8 @@ here. Its value in this project is learning the patterns in a codebase small eno
 Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
 
 - **The unit of work owns the repositories.** Code reaches storage only as `uow.clients`,
-  `uow.accounts`, `uow.transactions`, `uow.users` (CR 11) and `uow.idempotency` (CR 12), inside an `async with uow:` block; outside a block the
+  `uow.accounts`, `uow.transactions`, `uow.users` (CR 11), `uow.idempotency` (CR 12) and
+  `uow.audit_log` (CR 13), inside an `async with uow:` block; outside a block the
   properties raise `RuntimeError`. So no write can bypass a unit of work.
 - **One unit of work per operation.** `Bank` (CR 05) receives a `UnitOfWorkFactory`
   (`Callable[[], UnitOfWork]`) and a clock, and calls `async with self._new_uow() as uow:` in every
@@ -405,8 +410,8 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   `InMemoryStorage`. The repositories read through `collections.ChainMap(staged, committed)`, so a
   block sees its own staged changes, and other blocks see committed data only.
 - **Commit on normal exit, discard on any exception** (including `asyncio.CancelledError`).
-  `__aexit__` returns `None`, so the exception propagates. The commit is three `dict.update` calls
-  with no `await` and no validation (every check ran when the change was staged), so it can't
+  `__aexit__` returns `None`, so the exception propagates. The commit is one `dict.update` call
+  per repository, with no `await` and no validation (every check ran when the change was staged), so it can't
   fail halfway and no other task can see it half-applied.
 - **`add` / `update` / `append`, no deletes.** `add` and `append` of an existing ID raise
   `ValueError`; `update` of an unknown ID raises `ClientNotFoundError` / `AccountNotFoundError`, as
@@ -433,6 +438,26 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   `(user_id, key)`, are frozen (not copied), and are never deleted: an expired one is simply
   overwritten, because a delete through the `ChainMap` would only reach the staged layer.
   `get` returns expired records too; expiry is `Bank`'s business, because it owns the clock.
+- **The audit log (CR 13):** `AuditLogRepository` has `append(entry)`, `list_newest_first(*,
+  limit, offset)` and `count()`, and no update or delete. An `AuditEntry` is frozen (ID,
+  timestamp, `performed_by`, `action`, `target_id`, `details`); its `details` are a read-only
+  `MappingProxyType` copy of `str` to `str`, because `frozen=True` is shallow. Newest first is
+  by timestamp; equal timestamps list the later-*stored* entry first (committed entries in
+  commit order, then the block's staged ones): `sorted(reversed(entries), key=...,
+  reverse=True)`, a stable sort. `count()` includes staged entries.
+- **Admin actions are audited in their own unit of work.** `create_client` (`CLIENT_CREATED`,
+  details `{"user_id": ...}`), `rename_client` (`CLIENT_RENAMED`, no details) and
+  `open_account` (`ACCOUNT_OPENED`, details `{"client_id": ..., "currency": ...}`) stage the
+  entry last in the block that does the action (`Bank._audit`, like `_remember`), so the action
+  and its entry are stored together or not at all, and a rejected action logs nothing. Money
+  operations are not audited: the ledger has them, with `performed_by`. `create_admin` is not
+  audited either: only the lifespan calls it, so no admin performs it. Appends need no lock: each
+  is a new `uuid4` key in the block's own staging dict, with no read-check-write.
+- **No personal data in the audit log.** `details` hold IDs and codes only, never names,
+  usernames or titles: the log is append-only, so a hard close (CR 15) could not erase them.
+  `Bank.audit_log(*, limit=50, offset=0)` returns an `AuditLogPage` (entries, total, limit,
+  offset) read in one block; it checks the page itself (`TypeError` / `ValueError`, a `bool` is
+  not an `int` here), because Python callers bypass the API's query model.
 - `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
   names and usernames are personal data).
 
@@ -635,7 +660,9 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   is deleted, but the ledger is kept under the same IDs. It's irreversible and never deletes
   financial records. (An automatic hard close after a retention period is on the later list.)
 - Every admin action is recorded in the **audit log** (`AuditEntry`: who, when, action, target,
-  details), in the same unit of work as the action itself.
+  details), in the same unit of work as the action itself. The audit log holds **no personal
+  data** (only IDs and codes), so a hard close has nothing to erase from it; a `CLIENT_CREATED`
+  entry's `user_id` then points at a deleted login, which is intended.
 
 ## HTTP API (FastAPI)
 
@@ -721,6 +748,22 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
   `422 invalid_amount`, while `"-5.00"` (which parses) sent to an unknown account is
   `404 account_not_found`. A transfer to the same unknown account twice is
   `422 same_account_transfer`.
+
+### Details (implemented in `api/`, CR 13)
+
+- **Audit log** (`GET /admin/audit-log?limit=&offset=`, admins only): reads the
+  `AuditLogQuery` model (`extra="forbid"`; `limit` 1 to 100, default 50; `offset` at least 0,
+  default 0). A bad value or an unknown parameter is `422 validation_error`, after the role
+  check (a customer gets 403 first). The limits are constants in `banking/audit.py`, used by
+  both the schema and `Bank`.
+- **Response** (`AuditLogPageOut`): an envelope `{"items": [AuditEntryOut, ...], "total": 3,
+  "limit": 50, "offset": 0}`, not a bare array (CR 09 Q9): `total` tells a client when to stop
+  paging, and fields can be added later without a breaking change. An offset past the end
+  gives `items: []` and the real `total`. `AuditEntryOut` has `id`, `timestamp` (UTC, trailing
+  `Z`), `performed_by` (shown: the endpoint is admin-only), `action`, `target_id` and
+  `details` (a `{string: string}` object).
+- **Who acted:** `POST /clients`, `PATCH /clients/{id}` and `POST /clients/{id}/accounts` pass
+  `performed_by=admin.id` from `AdminDep`.
 
 ### Errors
 
@@ -829,6 +872,10 @@ a separate Django project) is also out of scope for now.
 | Record holds the transaction ID and a digest, not the response (CR 12) | No personal data in a store that is never purged; the ledger stays the one source of truth, and a replay is byte-identical. |
 | Soft close; hard close anonymises | Financial records are never deleted; personal data can be. |
 | Admin audit log | Records who did which admin action. |
+| Audit entry staged in the action's own unit of work (CR 13) | The action and its entry are stored together or not at all; logging in a second block, a decorator or a middleware would leave a gap. |
+| No personal data in audit `details` (CR 13) | The log stays strictly append-only, and a hard close has nothing to erase from it; it still says who did what, to which ID, and when. |
+| `performed_by: UUID` on the admin methods (CR 13) | `Bank` authorizes nothing with it (the router does), so it records only the ID, as `open_account` already did. |
+| Paginated envelope with `total` for the audit log (CR 13) | A bare array can't grow without a breaking change; `total` tells a client when to stop. |
 | FastAPI as a thin layer; schemas separate from domain | The API can change without touching business rules, and rules are tested without HTTP. |
 | Every class has `__repr__` and `__str__` | `__repr__` helps debugging, `__str__` gives user-friendly output (required by the spec). |
 
