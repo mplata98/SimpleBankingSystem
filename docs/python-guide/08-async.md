@@ -69,6 +69,36 @@ bank.deposit(account_id, money, performed_by=user_id)
 await bank.deposit(account_id, money, performed_by=user_id)
 ```
 
+### `await` inside comprehensions
+
+`await` works inside a **list** comprehension in an `async def`
+([PEP 530](https://peps.python.org/pep-0530/)). `Bank.balances_report`
+([`bank.py`](../../src/banking/bank.py), CR 08) loads each client's accounts that way:
+
+```python
+entries = [
+    ClientBalances(client=client, accounts=tuple(await uow.accounts.list_by_client(client.id)))
+    for client in clients
+]
+```
+
+The same expression as a **generator** is a trap. A generator expression that contains `await`
+becomes an *asynchronous* generator, which `tuple()` (or `list()`, `sum()`) can't iterate:
+
+```python
+# DON'T: mypy reports [arg-type]; at runtime TypeError: 'async_generator' object is not iterable
+entries = tuple(ClientBalances(..., accounts=tuple(await ...)) for client in clients)
+```
+
+When the *source* itself is an async iterator, use `async for` in the comprehension:
+`[x async for x in agen]`.
+
+The awaits run **one after the other**, not with `asyncio.gather`, on purpose: the in-memory
+calls never wait, so there is nothing to overlap, and a real database session (one connection)
+does not allow concurrent queries on it anyway. It all runs inside **one** unit of work, so the
+report is one consistent read; calling `list_clients()` and then `list_accounts()` per client
+would open N+1 separate ones.
+
 ---
 
 ## 3. Running things concurrently

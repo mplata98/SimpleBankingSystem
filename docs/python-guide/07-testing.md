@@ -312,6 +312,24 @@ A one-off clock can be a lambda: `clock=lambda: FIXED_TIME`. No mocking library 
 of `datetime` are involved; in Java you would implement `java.time.Clock`, here a function is
 enough.
 
+**A clock that moves.** Date-range tests (CR 08's statements) need each operation at a different
+time. `stepping_clock` in [`tests/test_bank.py`](../../tests/test_bank.py) is a fixture that
+returns a **closure**: a function that keeps a counter alive between calls, so call *n* returns
+`FIXED_TIME + n days`:
+
+```python
+@pytest.fixture
+def stepping_clock() -> Clock:
+    days = itertools.count()  # 0, 1, 2, ... (one counter per test: fixtures are per test)
+    return lambda: FIXED_TIME + timedelta(days=next(days))
+```
+
+`dated_bank` is a `Bank` with that clock, so in the `dated_account` fixture the opening deposit
+is on day 0, the next deposit on day 1, and so on. Only successful operations call the clock
+(`create_client` never does), so if a later change adds a clock call the dates shift and the
+tests fail loudly. Put a bound **exactly** on an entry's time (`start=day(1)`) to test the
+half-open range's edge: that entry is in the period and must not also count in the opening balance.
+
 When a test uses the **default** clock, don't compare with the current time:
 
 ```python

@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import defaultdict
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Final, Protocol, override
 from uuid import UUID
 
@@ -9,6 +11,8 @@ from banking.account import Account
 from banking.client import Client
 from banking.exceptions import SameAccountTransferError
 from banking.money import Currency, Money
+from banking.report import BalancesReport, ClientBalances
+from banking.statement import Statement
 from banking.transaction import SYSTEM_USER_ID, Clock, Transaction, utc_now
 from banking.unit_of_work import UnitOfWorkFactory
 
@@ -295,6 +299,64 @@ class Bank:
             await uow.transactions.append(transaction)
         return transaction
 
+    async def statement(
+        self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
+    ) -> Statement:
+        """Return the account's statement for ``[start, end)``; the full history by default.
+
+        ``start`` is included and ``end`` is not, so consecutive periods never overlap. Bounds
+        may be in any time zone; the statement holds them in UTC. Everything is read in one
+        unit of work. The account is looked up before the bounds are checked, so an unknown
+        account is reported first.
+
+        Raises:
+            TypeError: If account_id is not a UUID, or a bound is not a datetime.
+            ValueError: If a bound is naive (no time zone), or start is after end.
+            AccountNotFoundError: If no account has this ID.
+        """
+        _require_uuid(account_id, "account_id")
+        # A read: no lock. A commit runs with no await in between, so no half operation shows.
+        async with self._new_uow() as uow:
+            account = await uow.accounts.get(account_id)
+            # The period first: this call checks both bounds and names the right one in errors.
+            transactions = await uow.transactions.list_by_account(account_id, start=start, end=end)
+            # [beginning, start) and [start, end) tile the ledger: nothing counted twice or missed.
+            earlier = (
+                await uow.transactions.list_by_account(account_id, end=start)
+                if start is not None
+                else []
+            )
+        # The balance at `start` is the sum of everything before it (balance == sum of ledger).
+        opening = sum(
+            (t.signed_amount for t in earlier), start=Money(Decimal("0"), account.currency)
+        )
+        return Statement(
+            account=account,
+            start=_as_utc(start),
+            end=_as_utc(end),
+            opening_balance=opening,
+            transactions=tuple(transactions),
+        )
+
+    async def balances_report(self) -> BalancesReport:
+        """Return every client with their accounts and balances, and the totals per currency.
+
+        All clients and accounts are read in one unit of work, so the report is one consistent
+        snapshot (no transfer is half in it).
+        """
+        async with self._new_uow() as uow:
+            clients = await uow.clients.list_all()
+            # A list comprehension, not tuple(<generator>): a generator expression that awaits
+            # is an *async* generator, and tuple() can't consume one.
+            entries = [
+                ClientBalances(
+                    client=client,
+                    accounts=tuple(await uow.accounts.list_by_client(client.id)),
+                )
+                for client in clients
+            ]
+        return BalancesReport(clients=tuple(entries))
+
     def _lock_for(self, account_id: UUID) -> asyncio.Lock:
         """Return the account's lock, creating it on first use.
 
@@ -314,3 +376,12 @@ def _require_uuid(value: UUID, name: str) -> None:
     """Raise TypeError if ``value`` is not a UUID (guards untyped callers: JSON, REPL)."""
     if not isinstance(value, UUID):
         raise TypeError(f"{name} must be a UUID, not {type(value).__name__}")
+
+
+def _as_utc(bound: datetime | None) -> datetime | None:
+    """Return the bound converted to UTC; None stays None.
+
+    Only for bounds the ledger has already validated: astimezone() on a naive datetime would
+    silently assume the machine's local zone.
+    """
+    return None if bound is None else bound.astimezone(UTC)

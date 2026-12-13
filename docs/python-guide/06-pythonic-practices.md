@@ -183,6 +183,36 @@ class that keeps `object`'s identity equality. It declares `__slots__ = ("_name"
 by hand, which fixes the attribute set like a dataclass's `slots=True`; the property name `name`
 must not also appear in `__slots__`, or class creation fails.
 
+**Read models: frozen dataclasses with derived properties.** [`Statement`](../../src/banking/statement.py)
+(CR 08) is a snapshot of facts, so it is a frozen, slotted, `kw_only` dataclass, like a Java
+`record`. Its fields are only the inputs; the totals are computed:
+
+```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Statement:
+    account: Account
+    start: datetime | None = None    # kw_only lets defaulted fields come before required ones
+    end: datetime | None = None
+    opening_balance: Money
+    transactions: tuple[Transaction, ...]   # a tuple, not a list
+
+    @property
+    def closing_balance(self) -> Money:
+        return sum((t.signed_amount for t in self.transactions), start=self.opening_balance)
+```
+
+Three things a Java developer should know (they hold for Java records too):
+
+- **`frozen=True` is shallow.** It stops `statement.transactions = ...`, but a `list` field could
+  still be appended to. That is why `transactions` is a `tuple` (and `Transaction` is frozen).
+- **`functools.cached_property` needs a `__dict__`**, and a `slots=True` dataclass has none, so
+  caching a derived value that way fails. `Statement` uses plain properties: the sums are small,
+  and a property can never disagree with the fields ("make the wrong state unrepresentable").
+- **The generated `__eq__` is a value equality only if every field is a value.** A `Statement`
+  holds an `Account`, an entity with identity equality, and every read returns a new copy, so
+  two statements of the same account built from two reads are *not* equal. Nothing compares
+  statements, so the default is kept; `eq=False` would say it in code.
+
 ### `__repr__` vs `__str__`
 
 - `__repr__`: for developers, unambiguous, ideally looks like code that recreates the object:
@@ -436,8 +466,9 @@ balances = [a.balance for a in accounts]
 usd_accounts = [a for a in accounts if a.currency is Currency.USD]
 rich = {a.id: a for a in usd_accounts if a.balance > Money(Decimal("1000"), Currency.USD)}
 
-# Generator expressions for aggregates (no intermediate list)
-total = sum((a.balance for a in usd_accounts), start=Money(Decimal("0"), Currency.USD))
+# Generator expressions for aggregates (no intermediate list): Statement.total_in
+zero = Money(Decimal("0"), currency)
+total_in = sum((t.amount for t in transactions if t.is_credit), start=zero)
 
 # Iterate directly; enumerate if you need an index
 for i, tx in enumerate(transactions, start=1):
@@ -453,6 +484,9 @@ msg = f"{client.name}: {account.balance}"
 if not transactions:
     print("No transactions yet")
 
+# ... so `or` gives a fallback without an if (Statement.__str__)
+lines = [str(t) for t in transactions] or ["No transactions in this period"]
+
 # Unpacking
 first, *rest = transactions
 
@@ -462,7 +496,33 @@ count = counts.get(key, 0)
 
 `sum()` needs `start=` for anything that is not a number: its default start is the integer `0`,
 and `0 + Money(...)` raises `TypeError`. The balances are filtered to one currency first, because
-adding USD to EUR raises `CurrencyMismatchError`.
+adding USD to EUR raises `CurrencyMismatchError`. A [`Statement`](../../src/banking/statement.py)
+never has that problem: it holds one account's transactions, so one currency.
+
+**Grouping and summing: `defaultdict`.** [`BalancesReport.totals`](../../src/banking/report.py)
+sums every balance per currency. A `defaultdict(Decimal)` creates a missing key's value by
+calling `Decimal()`, which is `Decimal("0")`, like Java's `map.merge(key, value, BigDecimal::add)`:
+
+```python
+sums: defaultdict[Currency, Decimal] = defaultdict(Decimal)
+for entry in self.clients:          # two loops: a plain for, not a crammed comprehension
+    for account in entry.accounts:
+        sums[account.currency] += account.balance.amount
+return {currency: Money(sums[currency], currency) for currency in Currency if currency in sums}
+```
+
+`Money` can't be the default: the factory is called with no arguments, so it wouldn't know the
+currency. The result iterates `Currency`, so the order is stable whatever order the accounts were
+opened in.
+
+**DON'T** reach for `itertools.groupby` here. It groups only *consecutive* equal keys, so
+unsorted input splits a currency into several groups:
+
+```python
+# DON'T: accounts in opening order USD, EUR, USD give "USD" twice
+for currency, group in groupby(accounts, key=lambda a: a.currency): ...
+# groupby needs sorted(accounts, key=<the same key>) first; defaultdict needs no sort
+```
 
 **DON'T** write `for i in range(len(items)):` just to index `items[i]`.
 **DON'T** write `if len(items) == 0:` or `if flag == True:`.

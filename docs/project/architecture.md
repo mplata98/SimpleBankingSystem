@@ -2,8 +2,8 @@
 
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
-> accounts), CR 06 (deposits and withdrawals) and CR 07 (transfers) are implemented; the rest
-> is planned.
+> accounts), CR 06 (deposits and withdrawals), CR 07 (transfers) and CR 08 (statements and
+> reports) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -45,7 +45,8 @@ src/banking/
 ├── client.py                # Client: id, name (renamable), status                    [sync]
 ├── account.py               # Account: id, client_id, currency, balance (property)    [sync]
 ├── transaction.py           # Transaction (immutable ledger entry) + TransactionType  [sync]
-├── statement.py             # Statement read model                                    [sync]
+├── statement.py             # Statement read model (one account, one period)          [sync]
+├── report.py                # BalancesReport + ClientBalances read models             [sync]
 ├── user.py                  # User: login, password hash, role                        [sync]
 ├── audit.py                 # AuditEntry + AuditAction                                [sync]
 ├── repositories.py          # async Protocols: ClientRepository, AccountRepository,
@@ -188,7 +189,40 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     ledger. CR 10's criterion reads "returns both transactions / the transfer ID (201)"; this
     satisfies the transfer-ID reading (the owner may decide otherwise there).
 - **Statement:** per account, optional date range, opening balance, transactions oldest first,
-  totals in and out, closing balance. There is no combined cross-currency statement.
+  totals in and out, closing balance. There is no combined cross-currency statement. Details
+  (implemented in `statement.py` and `bank.py`, CR 08):
+  - **`await bank.statement(account_id, *, start=None, end=None)`**, bounds keyword-only. The
+    period is the ledger query's: timezone-aware `datetime`s in any zone, half-open
+    `[start, end)`, so consecutive periods never overlap. The `Statement` stores the bounds
+    converted to UTC (`tzinfo is UTC`, like `Transaction`). Dates ("which day, in whose time
+    zone") are left to the API (CR 10). Without bounds it covers the whole history.
+  - **A frozen, slotted, `kw_only` dataclass** with only the inputs as fields: `account`, `start`,
+    `end`, `opening_balance`, `transactions` (a `tuple`, because `frozen` is shallow). `account`
+    is the snapshot read in the same unit of work: `account.balance` is the balance *then*,
+    `closing_balance` the balance at the end of the period.
+  - **Derived values are properties:** `total_in` / `total_out` split on the new
+    `Transaction.is_credit` (`DEPOSIT`, `TRANSFER_IN`; `signed_amount` uses it too), and
+    `closing_balance` adds the `signed_amount`s onto the opening balance. So an inconsistent
+    statement can't be built, and `opening + in - out == closing` compares two calculations.
+  - **Opening balance** = the sum of the `signed_amount`s of the entries before `start` (a second
+    ledger query with `end=start`); zero without a `start`. `[beginning, start)` and
+    `[start, end)` tile the ledger, so an entry exactly at `start` is counted once.
+  - **Check order:** ID guard, account lookup (`AccountNotFoundError`), then the bounds (checked
+    by the period query, which runs first so errors name the right bound). Bad bounds raise
+    `TypeError` / `ValueError`: programming errors at this level; CR 10 rejects them with 422 first.
+  - **The statement only validates what keeps it truthful**, all as `ValueError` (only `Bank`
+    builds one): UTC bounds, an opening balance in the account's currency, and no transaction of
+    another account. The last check is what makes "no combined statement" structural.
+  - **`str(statement)`**: a header, the period (`all history`, `from ...`, `before ...` or both;
+    "before" because `end` is excluded), the opening balance, one `str(transaction)` line per
+    entry (or `No transactions in this period`), total in, total out and closing balance.
+- **Balances report:** `await bank.balances_report()` returns a frozen `BalancesReport` (in
+  `report.py`, CR 08): a tuple of `ClientBalances(client, accounts)`, every client in creation
+  order with their accounts in opening order (a client without accounts is included). A
+  `ClientBalances` rejects another client's account (`ValueError`). `totals` is a
+  `dict[Currency, Money]` of the currencies held (an account at 0.00 counts), in `Currency`
+  declaration order, built with `defaultdict(Decimal)`; there is no grand total (no exchange).
+  Closed clients and accounts (CR 14) will be included too.
 - **Time** comes from an injectable `clock: Callable[[], datetime]` (the `Clock` type alias in
   `transaction.py`), so tests use a fixed time. The clock is **passed to each operation**
   (`clock=`, default `utc_now`), not stored on the account: repositories copy accounts (CR 04) and
@@ -200,8 +234,9 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
 The project uses **async on purpose, as a teaching example** (owner's decision, see
 [python-guide/08-async.md](../python-guide/08-async.md)). The rule is:
 
-- **Domain classes are synchronous:** `Money`, `Client`, `Account`, `Transaction`, `Statement` and the
-  exceptions only do validation and arithmetic. There is nothing to wait for, so they stay plain and easy to test.
+- **Domain classes are synchronous:** `Money`, `Client`, `Account`, `Transaction`, the read
+  models `Statement` and `BalancesReport`, and the exceptions only do validation and
+  arithmetic. There is nothing to wait for, so they stay plain and easy to test.
 - **The storage and service layers are async:** each repository is an async `Protocol`, with
   in-memory implementations. A database adapter could be added later without changing `Bank`
   (not part of version 1.0.0).
@@ -247,6 +282,15 @@ Details (implemented in `bank.py`, CR 05):
   *reads* the client (for the name snapshot), so a rename racing a deposit gives it either the old
   or the new name, both correct at that moment. The locks of `deposit` / `withdraw` are under
   [Concurrency](#concurrency).
+- **Reads (CR 08):** `statement` and `balances_report` each read everything in **one** unit of
+  work and take **no lock**. A reader can't see half an operation, because a commit is three
+  `dict.update` calls with no `await`. Strictly, the in-memory unit of work reads committed data
+  live (a `ChainMap`), which is "read committed", not a snapshot; it acts as a snapshot only
+  because no repository `await` ever suspends, so the whole block runs without another task in
+  between. A database adapter (not planned) would need snapshot isolation (for example
+  `REPEATABLE READ`) for the same guarantee. That is also why `balances_report` does not call
+  `list_clients()` and `list_accounts()` (N+1 separate blocks). Locking every account instead
+  would stop all money movement while an admin reads a report.
 
 Honest note: with in-memory repositories nothing really waits, so async brings no speed-up
 here. Its value in this project is learning the patterns in a codebase small enough to read.
@@ -474,6 +518,8 @@ a separate Django project) is also out of scope for now.
 | Opening balance recorded as a deposit | Keeps the invariant: balance == sum of the ledger. |
 | Separate append-only ledger | Auditing; statements filter by date; transfers write to one place. |
 | Double-entry transfers with `transfer_id` | Each account's history stays complete on its own. |
+| Statement totals and closing balance as derived properties | An inconsistent statement can't be built; the invariant test compares two calculations. |
+| Opening balance summed from the ledger before `start` | Uses the tested invariant "balance == sum of the ledger"; the half-open range counts each entry once. |
 | Unit of Work | Atomic (all-or-nothing) transfers; maps onto DB transactions later. |
 | UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; would map onto a DB session if a database is added later. |
 | Copies + per-UoW staging area | Uncommitted changes can't leak through shared objects or shared storage; read-your-writes inside a block. |
