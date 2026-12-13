@@ -48,6 +48,7 @@ How this system is specified, designed and developed.
 
 - [Requirements](docs/project/requirements.md): user story and acceptance criteria
 - [Architecture](docs/project/architecture.md): modules, async layers, API design, key decisions
+- [API errors](docs/project/api-errors.md): the problem-details error format and every error code
 - [Development](docs/project/development.md): setup, commands, CI, security, commit messages and releases
 - [CR inbox](docs/project/inbox/README.md): drop new change requests here
 - [Feature backlog](docs/project/features/README.md): how each feature was requested, planned and built

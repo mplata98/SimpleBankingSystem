@@ -24,7 +24,7 @@ recommended extensions when prompted.
 | `pip-audit --skip-editable` | Check installed dependencies for known vulnerabilities |
 | `pre-commit run --all-files` | Run the git hooks (gitleaks secret scan) by hand |
 | `python scripts/release_guard.py` | Check nothing asks for 1.0.0 before all v1.0.0 CRs are done ([guard](#the-100-guard)) |
-| `fastapi dev src/banking/api/main.py` | Run the API with auto-reload (once it exists); docs at `/docs` |
+| `fastapi dev src/banking/api/main.py` | Run the API with auto-reload; docs at `/docs` |
 
 `pytest --cov=banking`, `ruff check .`, `ruff format .` and `mypy` must all pass before a change is
 considered done. CI runs the same commands, so if they pass locally they should pass on GitHub.

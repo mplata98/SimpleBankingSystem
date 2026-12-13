@@ -57,6 +57,7 @@ The scribe updates the status after every step.
 | 006 | Deposits and withdrawals | Done | [request](006-deposits-and-withdrawals/request.md) | [plan](006-deposits-and-withdrawals/plan.md) | [plan review 1](006-deposits-and-withdrawals/reviews/plan-review-1.md), [code review 1](006-deposits-and-withdrawals/reviews/code-review-1.md) | [notes](006-deposits-and-withdrawals/notes.md) |
 | 007 | Transfers between accounts | Done | [request](007-transfers/request.md) | [plan](007-transfers/plan.md) | [plan review 1](007-transfers/reviews/plan-review-1.md), [code review 1](007-transfers/reviews/code-review-1.md) | [notes](007-transfers/notes.md) |
 | 008 | Statements and reports | Done | [request](008-statements-and-reports/request.md) | [plan](008-statements-and-reports/plan.md) | [plan review 1](008-statements-and-reports/reviews/plan-review-1.md), [code review 1](008-statements-and-reports/reviews/code-review-1.md) | [notes](008-statements-and-reports/notes.md) |
+| 009 | API foundation, errors and client endpoints | Done | [request](009-api-foundation/request.md) | [plan](009-api-foundation/plan.md) | [plan review 1](009-api-foundation/reviews/plan-review-1.md), [plan review 2](009-api-foundation/reviews/plan-review-2.md), [code review 1](009-api-foundation/reviews/code-review-1.md) | [notes](009-api-foundation/notes.md) |
 | 016 | SQLite persistence | Dropped | [request](016-sqlite-persistence/request.md) | - | - | [notes](016-sqlite-persistence/notes.md) |
 
 ---

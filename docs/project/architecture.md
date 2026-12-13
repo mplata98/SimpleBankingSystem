@@ -2,8 +2,9 @@
 
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
-> accounts), CR 06 (deposits and withdrawals), CR 07 (transfers) and CR 08 (statements and
-> reports) are implemented; the rest is planned.
+> accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
+> reports) and CR 09 (API foundation, errors and client endpoints) are implemented; the rest is
+> planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -59,13 +60,20 @@ src/banking/
 │   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
 ├── bank.py                  # Bank: async service, per-account locks, clock           [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
-    ├── main.py              # create_app() factory, lifespan, `app` for uvicorn
-    ├── dependencies.py      # get_bank(), current user, role checks
-    ├── security.py          # JWT and password hashing
-    ├── errors.py            # maps domain exceptions to RFC 9457 problem responses
-    ├── idempotency.py       # Idempotency-Key handling
-    ├── routes/              # auth, me, clients, accounts, transfers, admin
+    ├── main.py              # API_PREFIX, lifespan, create_app() factory, `app` for fastapi dev
+    ├── dependencies.py      # get_bank(), BankDep; later: current user, role checks
+    ├── errors.py            # error codes -> RFC 9457 problem responses; OpenAPI helpers
+    ├── security.py          # JWT and password hashing                          (CR 11)
+    ├── idempotency.py       # Idempotency-Key handling                          (CR 12)
+    ├── routes/              # one router per URL prefix
+    │   ├── clients.py       # /clients: create, list, get, rename, open an account
+    │   └── accounts.py      # /accounts: get an account
+    │                        #   later: auth, me, transfers, admin
     └── schemas/             # Pydantic schemas, grouped per resource
+        ├── problems.py      # ErrorCode (StrEnum), FieldError, Problem
+        ├── money.py         # AmountIn (request amount text), MoneyOut
+        ├── clients.py       # ClientCreate, ClientRename, ClientOut
+        └── accounts.py      # AccountOpen, AccountOut
 ```
 
 ## Domain model
@@ -460,21 +468,51 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
 | admin | `GET` | `/admin/balances` | all clients' balances, totals per currency |
 | admin | `GET` | `/admin/audit-log` | admin actions, paginated |
 
+### Details (implemented in `api/`, CR 09)
+
+- **Composition root:** the `lifespan` in `main.py` creates one `InMemoryStorage` and one `Bank`
+  at startup and stores the `Bank` on `app.state`; `get_bank` reads it from there. Tests build a
+  fresh app with `create_app()` and override `get_bank` with their own `Bank`.
+- **Docs stay at the root:** `/docs` and `/openapi.json` are not under `/api/v1`; every API route is.
+- **Request schemas forbid unknown fields** (`extra="forbid"`), so a misspelled field is a 422
+  instead of being silently ignored.
+- **The schema checks the shape, the domain checks the rules.** A request amount is a JSON
+  string matching `^-?[0-9]+(\.[0-9]+)?$` (ASCII digits only); a JSON number or malformed text
+  is a `validation_error`. Decimal places, sign and maximum are checked by `Money` / `Account`
+  and come back as `invalid_amount` with the domain's message. Client names are validated only
+  by `Client` (Pydantic's length limits count before stripping, so they would disagree).
+- **Money in responses** is `MoneyOut`, `{"amount": "100.50", "currency": "USD"}`, always with
+  two decimals (`"100"` is sent as `"100.00"`).
+- `GET /clients` returns a bare JSON array in creation order, without pagination.
+
 ### Errors
 
 Every error, including FastAPI's own, is an **RFC 9457 problem response**
 (`application/problem+json`) with `type`, `title`, `status`, `detail` and our stable **`code`**. The
 `code` says *why*: a mistyped URL gives `404 route_not_found`, while our own 404 gives
-`account_not_found`. A plain-language page, `docs/project/api-errors.md` (CR 09), lists each HTTP
+`account_not_found`. A plain-language page, [api-errors.md](api-errors.md), lists each HTTP
 status's standard meaning next to what each of our codes means. Mapping happens centrally in `api/errors.py`:
+
+- **`type`** is the relative URI reference `/problems/<code>` (one constant,
+  `PROBLEM_TYPE_PREFIX`). It identifies the code's section in `api-errors.md`; it is not a link
+  to fetch. Switching to an absolute URL later is a one-line change.
+- **`errors`** appears only on `validation_error`: a list of `{loc, msg, type}` from Pydantic,
+  never the input the caller sent.
+- **Routes never raise `HTTPException`;** they raise a domain error. A route's
+  `HTTPException(404)` would be reported as `route_not_found`.
+- The tables are data and tests check them: every `BankingError` subclass has a code, and every
+  code has exactly one status source (our table, or the framework's status).
 
 | Status | Used for | Example codes |
 | --- | --- | --- |
 | 401 | missing, invalid or expired token; bad login | `not_authenticated` |
 | 403 | customer calling an admin endpoint | `forbidden` |
 | 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found` |
+| 405 | wrong HTTP method for an existing path | `method_not_allowed` |
 | 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `account_not_empty`, `client_not_closed` |
-| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, request validation |
+| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
+| 500 | unexpected bug (details only in the server log) | `internal_error` |
+| other | any other framework HTTP error, keeping its status | `http_error` |
 
 ### Exceptions
 

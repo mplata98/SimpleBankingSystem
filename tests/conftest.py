@@ -1,8 +1,18 @@
-"""Fixtures shared by several test files. pytest discovers this module automatically."""
+"""Fixtures shared by several test files. pytest discovers this module automatically.
 
+The API fixtures live here too, not in ``tests/api/conftest.py``: test folders have no
+``__init__.py``, so mypy would see two top-level modules named ``conftest`` and stop.
+"""
+
+from collections.abc import AsyncIterator
+
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from banking.account import Account
+from banking.api.dependencies import get_bank
+from banking.api.main import create_app
 from banking.bank import Bank
 from banking.client import Client
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
@@ -50,3 +60,19 @@ def bank(new_uow: UnitOfWorkFactory) -> Bank:
     A sync fixture: building a Bank awaits nothing, and async tests can use it all the same.
     """
     return Bank(new_uow=new_uow, clock=fixed_clock)
+
+
+@pytest.fixture
+def app(bank: Bank) -> FastAPI:
+    """A fresh app whose routes use the test's ``bank`` (fixed clock, empty storage)."""
+    app = create_app()
+    app.dependency_overrides[get_bank] = lambda: bank
+    return app
+
+
+@pytest.fixture
+async def api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client that calls ``app`` in-process (no server, no network, no lifespan)."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client

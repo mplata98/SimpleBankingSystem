@@ -47,66 +47,124 @@ See [architecture](../project/architecture.md) for the module layout.
 
 ## 3. A route, step by step
 
-The examples on this page are **illustrative until CR 09**, which adds the first routes.
+The real client routes are in
+[`src/banking/api/routes/clients.py`](../../src/banking/api/routes/clients.py), and their
+schemas in [`src/banking/api/schemas/clients.py`](../../src/banking/api/schemas/clients.py):
 
 ```python
-from uuid import UUID
-from fastapi import APIRouter, status
-from pydantic import BaseModel, Field
-
-router = APIRouter(prefix="/clients", tags=["clients"])
-
+# schemas/clients.py
 class ClientCreate(BaseModel):                       # request body schema
-    name: str = Field(min_length=1, max_length=100)
+    """Request body of POST /clients."""
+
+    model_config = ConfigDict(extra="forbid")        # unknown fields are a 422
+    name: str = Field(description=_NAME_DESCRIPTION, examples=["Ann Smith"])
+
 
 class ClientOut(BaseModel):                          # response schema
+    """A client in responses. A client holds no money, so there is no balance."""
+
     id: UUID
     name: str
+    status: ClientStatus
 
-@router.post("", status_code=status.HTTP_201_CREATED)
+    @classmethod
+    def from_domain(cls, client: Client) -> Self:    # alternative constructor, not a mapper class
+        return cls(id=client.id, name=client.name, status=client.status)
+
+
+# routes/clients.py
+router = APIRouter(prefix="/clients", tags=["clients"])
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    responses=problem_responses(ErrorCode.INVALID_CLIENT_NAME, ErrorCode.VALIDATION_ERROR),
+)
 async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
-    client = await bank.create_client(body.name)
-    return ClientOut(id=client.id, name=client.name)
+    """Register a new client."""
+    return ClientOut.from_domain(await bank.create_client(body.name))
 
-@router.get("/{client_id}")
+
+@router.get(
+    "/{client_id}",
+    responses=problem_responses(ErrorCode.CLIENT_NOT_FOUND, ErrorCode.VALIDATION_ERROR),
+)
 async def get_client(client_id: UUID, bank: BankDep) -> ClientOut:
-    client = await bank.get_client(client_id)
-    return ClientOut(id=client.id, name=client.name)
+    """Return one client."""
+    return ClientOut.from_domain(await bank.get_client(client_id))
 ```
 
 - `body: ClientCreate`: a Pydantic model parameter is read from the JSON body and validated.
   Invalid input returns **422** with a detailed error, before your code runs.
 - `client_id: UUID`: matches `{client_id}` in the path and is converted to a `UUID`; a malformed
-  ID returns 422.
+  ID returns 422, so `Bank` never sees a string.
 - `-> ClientOut`: the return type is the response schema. FastAPI validates and serialises it,
   and **drops any field not in the schema**, so internals never leak.
-- A client holds no money (its accounts do), so the client schemas have no balance. Money is sent
-  as a JSON **string** (`"100.50"`), never a number, so it stays exact (see
-  [architecture](../project/architecture.md)); the account schemas come with CR 10.
+- The path is `""`, not `"/"`: the router is included under `/api/v1`, so `""` gives
+  `/api/v1/clients`. `"/"` would give `/api/v1/clients/`, and FastAPI would answer
+  `/api/v1/clients` with a redirect.
+- `responses=` documents the error codes this route can return; they show up at `/docs`
+  (section 6).
+- `ClientOut.from_domain(...)` spells out every field. Pydantic could read the attributes itself
+  (`from_attributes=True`), but an explicit classmethod is checked by mypy, while
+  `from_attributes` fails only at runtime. mypy needs no Pydantic plugin for that: `BaseModel` is
+  marked with [PEP 681](https://peps.python.org/pep-0681/) `dataclass_transform`, so every model
+  gets a typed `__init__`, and `ClientOut(nmae="x")` is a mypy error.
+
+**Schemas don't repeat domain rules.** A Java habit is Bean Validation on the DTO *and* rules in
+the service. Here that would be two definitions of "a valid name" that drift apart, and they
+already would: Pydantic's `min_length` / `max_length` count characters *before* stripping, while
+`Client` counts after. So `ClientCreate.name` is a plain `str` with a description, and a blank
+name comes back from `Client` as `422 invalid_client_name`. Pydantic does what only the edge can
+do: wrong JSON types, malformed text, unknown fields and unknown enum values.
+
+**Unknown fields are rejected.** Pydantic ignores extra fields by default, so
+`{"currency": "USD", "initial_balanse": "500.00"}` (note the typo) would open an account at zero
+and answer 201. `model_config = ConfigDict(extra="forbid")` on every request schema turns that
+into a 422.
+
+**Money is a JSON string.** A client holds no money (its accounts do), so the client schemas have
+no balance. `AccountOut` and `MoneyOut` arrive in CR 09
+([`schemas/money.py`](../../src/banking/api/schemas/money.py)): a balance is
+`{"amount": "100.50", "currency": "USD"}`, formatted with `.2f` so it always has two decimals. A
+request amount (`AmountIn`) is a string matching `^-?[0-9]+(\.[0-9]+)?$`. It is anchored because
+Pydantic *searches* for a pattern, and it says `[0-9]`, not `\d`, because Pydantic's regex
+engine treats `\d` as any Unicode digit (and `Decimal("١٠")` is 10). Whether the amount has too
+many decimals or is negative is for `Money` to decide, which keeps one rule in one place.
 
 **DO** declare the response type in the return annotation (or `response_model=`), always.
 **DO** set explicit status codes for non-200 success (`201` on create, `204` on delete).
 **DO** use `async def` routes here, because the service is async. (A plain `def` route runs in
 a thread pool; use it only for blocking code you can't make async.)
 **DO** group routes per resource with `APIRouter` and include them in the app.
+**DO** forbid extra fields on request schemas.
+**DON'T** copy domain validation rules into schemas.
 
 ---
 
 ## 4. Dependency injection with `Depends`
+
+From [`src/banking/api/dependencies.py`](../../src/banking/api/dependencies.py):
 
 ```python
 from typing import Annotated
 from fastapi import Depends, Request
 
 def get_bank(request: Request) -> Bank:
-    bank: Bank = request.app.state.bank
+    """Return the Bank that the lifespan created for this app."""
+    bank: Bank = request.app.state.bank  # request.app is typed Any: name the type once, here
     return bank
 
-BankDep = Annotated[Bank, Depends(get_bank)]   # reusable alias
+type BankDep = Annotated[Bank, Depends(get_bank)]   # reusable alias
 ```
 
 Any route that declares `bank: BankDep` receives the shared `Bank`. In tests, the dependency can
 be swapped with `app.dependency_overrides[get_bank] = ...` (section 7).
+
+`BankDep` uses the 3.12 `type` statement, like every alias in this repo
+([page 6, section 8](06-pythonic-practices.md#8-typing)). FastAPI and Pydantic unwrap the
+resulting type alias and find the `Depends` inside, so it works exactly like the older
+`BankDep = Annotated[...]` assignment.
 
 **DO** use the `Annotated[..., Depends(...)]` style; it's the current recommendation and keeps
 signatures readable.
@@ -116,26 +174,48 @@ signatures readable.
 
 ## 5. Startup and shutdown: lifespan
 
-Shared objects (the `Bank`, later a database connection) are created once when the app starts:
+Shared objects (the `Bank`, later perhaps a database connection) are created once when the app
+starts. From [`src/banking/api/main.py`](../../src/banking/api/main.py):
 
 ```python
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
+API_PREFIX: Final = "/api/v1"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    storage = InMemoryStorage()  # startup: one storage for the app's lifetime
-    app.state.bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))  # default clock
+    """Create the app's one storage and one Bank at startup (the composition root)."""
+    storage = InMemoryStorage()
+    app.state.bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))  # clock: utc_now
     yield
-    # shutdown: close connections here
+    # Shutdown: nothing to close for in-memory storage.
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Simple Banking System", lifespan=lifespan)
-    app.include_router(clients.router)
+    """Build a new, fully configured app (tests build one per test)."""
+    app = FastAPI(
+        title="Simple Banking System",
+        version=__version__,
+        lifespan=lifespan,
+        responses=problem_responses(ErrorCode.INTERNAL_ERROR),  # every operation may 500
+    )
+    app.include_router(clients.router, prefix=API_PREFIX)
+    app.include_router(accounts.router, prefix=API_PREFIX)
     register_exception_handlers(app)
+    use_problem_media_type(app.openapi())  # section 6
     return app
+
+app = create_app()  # for `fastapi dev src/banking/api/main.py`; tests never use it
 ```
+
+In Spring terms, `create_app()` is the `@Configuration`, the lifespan is `@PostConstruct` /
+`@PreDestroy`, and `Depends(get_bank)` is constructor injection, without a container. The
+module-level `app` exists only because `fastapi dev` needs a variable to import; building it does
+no I/O, and the `Bank` only exists once the server runs the lifespan.
+
+**Newer option: lifespan dependencies.** Recent FastAPI versions can run a dependency once at
+startup, `Depends(get_bank, scope="lifespan")`, with no `Request` and no `app.state`
+([FastAPI: Lifespan](https://fastapi.tiangolo.com/advanced/lifespan/)). This repo doesn't use it
+yet: those values exist only after the lifespan has run, and `httpx.ASGITransport` (section 7)
+never runs it, so the tests would need an extra package (`asgi-lifespan`) or the synchronous
+`TestClient`. A later CR may switch.
 
 **DO** build the app in a `create_app()` factory function, so tests can create fresh apps.
 **DON'T** use the deprecated `@app.on_event("startup")`; use `lifespan`.
@@ -145,28 +225,68 @@ def create_app() -> FastAPI:
 ## 6. Errors: map domain exceptions to HTTP in one place
 
 The service raises domain exceptions (`ClientNotFoundError`, `InsufficientFundsError`). Routes
-don't catch them one by one; a handler translates them centrally:
+don't catch them; [`src/banking/api/errors.py`](../../src/banking/api/errors.py) turns every
+error into an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) **problem response**
+(`application/problem+json`) with `type`, `title`, `status`, `detail` and our stable `code`.
+Every code is explained in [api-errors.md](../project/api-errors.md).
 
 ```python
-from fastapi import FastAPI, Request, status
-from fastapi.responses import JSONResponse
+DOMAIN_ERROR_CODES: Final[Mapping[type[BankingError], ErrorCode]] = {
+    ClientNotFoundError: ErrorCode.CLIENT_NOT_FOUND,
+    InsufficientFundsError: ErrorCode.INSUFFICIENT_FUNDS,
+    ...
+}
 
 def register_exception_handlers(app: FastAPI) -> None:
-    @app.exception_handler(ClientNotFoundError)
-    async def not_found(request: Request, exc: ClientNotFoundError) -> JSONResponse:
-        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+    @app.exception_handler(BankingError)
+    async def handle_banking_error(request: Request, exc: BankingError) -> ProblemResponse:
+        return _known_problem(DOMAIN_ERROR_CODES[type(exc)], str(exc))
 
-    @app.exception_handler(InsufficientFundsError)
-    async def insufficient(request: Request, exc: InsufficientFundsError) -> JSONResponse:
-        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError) -> ProblemResponse:
+        ...  # validation_error, with an `errors` list of {loc, msg, type}
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_error(request: Request, exc: StarletteHTTPException) -> ProblemResponse:
+        ...  # route_not_found (404), method_not_allowed (405), else http_error
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> ProblemResponse:
+        return _known_problem(ErrorCode.INTERNAL_ERROR, "An unexpected error occurred.")
 ```
 
-| Situation | Status |
-| --- | --- |
-| Request body fails validation (FastAPI does this) | 422 |
-| Unknown client | 404 |
-| Business rule violated (insufficient funds, invalid amount) | 409 or 422, consistently |
-| Unexpected bug | 500 (don't catch it; let it surface in logs) |
+- **One handler, one table.** Starlette looks a handler up along the exception's class
+  hierarchy (`type(exc).__mro__`), so the `BankingError` handler catches every subclass. Java's
+  `@ControllerAdvice` with one `@ExceptionHandler` per exception would be nine near-identical
+  functions here; a dict is data, and a test checks that every `BankingError` subclass is in it.
+- **FastAPI's own errors get the same shape.** The router raises *Starlette's*
+  `HTTPException` for an unknown route or a wrong method, so the handler is registered for
+  Starlette's class (FastAPI's `HTTPException` is a subclass; a handler for it would never see
+  the router's 404). `RequestValidationError` is FastAPI's 422 for a bad request.
+- **The `Exception` handler doesn't hide bugs.** It runs in Starlette's
+  `ServerErrorMiddleware`, which sends our `500 internal_error` response and then *re-raises*
+  the exception, so Uvicorn still logs the traceback. In Spring terms: a `@ControllerAdvice` for
+  `Exception` that formats the response but still lets the container log the stack trace. The
+  body never includes `str(exc)`, which may hold internals.
+- **Handlers are registered with the decorator inside a function**, not with
+  `app.add_exception_handler(...)`: Starlette types that method's handler as taking any
+  `Exception`, so mypy strict rejects a handler that takes `exc: BankingError`.
+- **Routes never raise `HTTPException`;** they raise a domain error. An `HTTPException(404)` from
+  a route would be reported as `route_not_found`.
+- **OpenAPI.** `problem_responses(...)` builds a route's `responses=` from the same table, so
+  `/docs` lists each route's codes. FastAPI documents those bodies as `application/json`, so
+  `use_problem_media_type` relabels every 4xx/5xx body as `application/problem+json` once, in
+  `create_app()`. Every route with parameters or a body lists `validation_error`; otherwise
+  FastAPI would document its own 422 schema, and a test checks that it never appears.
+
+| Situation | Status | Code |
+| --- | --- | --- |
+| Request body, path or query fails validation (FastAPI does this) | 422 | `validation_error` |
+| Unknown client | 404 | `client_not_found` |
+| Unknown URL | 404 | `route_not_found` |
+| Business rule violated by the input (invalid amount, blank name) | 422 | e.g. `invalid_amount` |
+| Conflict with the current state (insufficient funds) | 409 | e.g. `insufficient_funds` |
+| Unexpected bug | 500 | `internal_error` (traceback in the server log) |
 
 **DON'T** return `{"error": ...}` with status 200.
 **DON'T** leak stack traces or internal details in responses.
@@ -176,37 +296,65 @@ def register_exception_handlers(app: FastAPI) -> None:
 ## 7. Testing the API
 
 Use `httpx.AsyncClient` with `ASGITransport`: it calls the app in-process, with no real server
-or network, and fits the async test setup from [page 7](07-testing.md#10-async-tests).
+or network, and fits the async test setup from [page 7](07-testing.md#10-async-tests). The
+fixtures are in [`tests/conftest.py`](../../tests/conftest.py) and build on the existing `bank`
+fixture, so API tests get the same fixed clock and fresh storage as the service tests:
 
 ```python
-from collections.abc import AsyncIterator
-import httpx
-import pytest
+@pytest.fixture
+def app(bank: Bank) -> FastAPI:
+    """A fresh app whose routes use the test's ``bank`` (fixed clock, empty storage)."""
+    app = create_app()
+    app.dependency_overrides[get_bank] = lambda: bank
+    return app
+
 
 @pytest.fixture
-async def api() -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app()
-    storage = InMemoryStorage()
-    bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))
-    app.dependency_overrides[get_bank] = lambda: bank    # fresh, isolated state per test
+async def api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client that calls ``app`` in-process (no server, no network, no lifespan)."""
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
-
-async def test_create_client_returns_201_and_body(api: httpx.AsyncClient) -> None:
-    response = await api.post("/clients", json={"name": "Ann"})
-
-    assert response.status_code == 201
-    assert response.json()["name"] == "Ann"   # the ID is a random UUID, so check only the name
-
-async def test_create_client_with_empty_name_returns_422(api: httpx.AsyncClient) -> None:
-    response = await api.post("/clients", json={"name": ""})
-
-    assert response.status_code == 422
 ```
 
+They live in the root `tests/conftest.py`, not `tests/api/conftest.py`: the test folders have no
+`__init__.py`, so mypy would see two top-level modules named `conftest` and stop.
+
+From [`tests/api/test_api_clients.py`](../../tests/api/test_api_clients.py):
+
+```python
+async def test_create_client_returns_201_with_the_client(api: httpx.AsyncClient) -> None:
+    response = await api.post("/api/v1/clients", json={"name": "  Ann Smith "})
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == "Ann Smith"  # stripped by the domain
+    ...
+
+
+async def test_create_client_with_blank_name_returns_422_invalid_client_name(
+    api: httpx.AsyncClient,
+) -> None:
+    response = await api.post("/api/v1/clients", json={"name": "   "})
+
+    assert_problem(response, status=422, code="invalid_client_name")
+```
+
+`assert_problem` (in [`tests/helpers.py`](../../tests/helpers.py)) checks the whole problem
+contract in one line: status, `application/problem+json`, `type`, `title`, `detail` and `code`.
+Arrange through `bank` when that's shorter (`client = await bank.create_client("Ann Smith")`),
+then act and assert through HTTP. Spell URLs out in full (`/api/v1/...`), so every test also
+checks the prefix.
+
 Note: `ASGITransport` doesn't run the `lifespan`, which is why the test injects its own `Bank`
-through `dependency_overrides`. That's also what keeps tests isolated from each other.
+through `dependency_overrides`. That's also what keeps tests isolated from each other. The one
+test that checks the real lifespan runs it by hand, `async with app.router.lifespan_context(app):`
+([`tests/api/test_api_dependencies.py`](../../tests/api/test_api_dependencies.py)).
+
+**Testing a 500.** By default `ASGITransport` re-raises the app's exception into the test, so a
+test of the `internal_error` response builds its own client with
+`httpx.ASGITransport(app=app, raise_app_exceptions=False)` and gets the response a real server
+would send.
 
 **DO** test the HTTP contract: status codes, response bodies, validation errors, error mapping.
 **DON'T** re-test every business rule through HTTP; those are covered by the service and domain
@@ -231,7 +379,11 @@ your type hints. (`fastapi` is the CLI from the `fastapi[standard]` extra; it ru
 - [ ] Routes are thin: one service call, no business rules.
 - [ ] Request and response bodies are Pydantic schemas, separate from domain classes.
 - [ ] Every route declares its response type and success status code.
-- [ ] Domain exceptions are mapped to HTTP status codes in the exception handlers.
+- [ ] Domain exceptions are mapped to HTTP status codes in `api/errors.py`, as problem
+      responses with a stable `code`; routes never raise `HTTPException`.
+- [ ] Every route with parameters or a body lists its codes, including `validation_error`, in
+      `responses=problem_responses(...)`.
+- [ ] Request schemas forbid extra fields and don't repeat domain rules.
 - [ ] Services come from `Depends`, never from import-time globals.
 - [ ] API tests use `httpx.AsyncClient` + `ASGITransport` with overridden dependencies.
 

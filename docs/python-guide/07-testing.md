@@ -416,11 +416,22 @@ HTTP endpoints are tested in-process with `httpx.AsyncClient` and `ASGITransport
 
 ```
 tests/
-├── test_client.py        # sync domain tests
-├── test_bank.py          # async service tests
-└── api/
-    └── test_clients_api.py   # HTTP tests via httpx.AsyncClient
+├── conftest.py               # all shared fixtures, including the API's `app` and `api`
+├── helpers.py                # plain helpers, including assert_problem() for error responses
+├── test_client.py            # sync domain tests
+├── test_bank.py              # async service tests
+└── api/                      # HTTP tests via httpx.AsyncClient
+    ├── test_api_main.py          # lifespan, route table, OpenAPI document
+    ├── test_api_dependencies.py  # get_bank with the real lifespan
+    ├── test_api_errors.py        # error mapping, problem responses, documented codes
+    ├── test_api_clients.py       # /clients endpoints  (src/banking/api/routes/clients.py)
+    └── test_api_accounts.py      # /accounts endpoints (src/banking/api/routes/accounts.py)
 ```
+
+The `test_api_` prefix keeps every test file name unique (section 1): `routes/clients.py` would
+otherwise give a second `test_clients.py`. For the same reason the API fixtures live in the one
+`tests/conftest.py`: the test folders have no `__init__.py`, so a second `tests/api/conftest.py`
+would make mypy report "Duplicate module named 'conftest'".
 
 ---
 
