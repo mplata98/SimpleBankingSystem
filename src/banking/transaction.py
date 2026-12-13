@@ -75,9 +75,14 @@ class Transaction:
             )
 
     @property
+    def is_credit(self) -> bool:
+        """True if this entry adds money to the balance (DEPOSIT, TRANSFER_IN)."""
+        return self.type in _CREDIT_TYPES
+
+    @property
     def signed_amount(self) -> Money:
         """The amount as a balance change: positive for credits, negative for debits."""
-        if self.type in _CREDIT_TYPES:
+        if self.is_credit:  # one source of truth for "which types add money"
             return self.amount
         # copy_negate() only flips the sign, so it is always exact; unary minus would round to
         # the context precision first, like abs() vs copy_abs() in Money.

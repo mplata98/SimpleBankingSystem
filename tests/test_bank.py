@@ -1,10 +1,11 @@
 """Tests for banking.bank: the async Bank service for clients, accounts and their money."""
 
 import asyncio
+import itertools
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import TracebackType
 from typing import Final, override
@@ -30,7 +31,13 @@ from banking.exceptions import (
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency, Money
 from banking.repositories import AccountRepository, TransactionRepository
-from banking.transaction import MAX_TITLE_LENGTH, SYSTEM_USER_ID, Transaction, TransactionType
+from banking.transaction import (
+    MAX_TITLE_LENGTH,
+    SYSTEM_USER_ID,
+    Clock,
+    Transaction,
+    TransactionType,
+)
 from banking.unit_of_work import UnitOfWorkFactory
 from helpers import FIXED_TIME, fixed_clock, usd
 
@@ -1220,3 +1227,295 @@ async def test_concurrent_transfers_and_deposits_lose_no_update(
 
     assert (await bank.get_account(opened_account.id)).balance == usd(sender_balance)
     assert (await bank.get_account(other_account.id)).balance == usd(receiver_balance)
+
+
+# Statements (CR 08). Range tests use `dated_bank`, whose clock moves one day per call, so each
+# operation gets its own timestamp. `counting_bank` counts the units of work a call opens.
+
+
+@pytest.fixture
+def stepping_clock() -> Clock:
+    """A clock whose n-th call (counting from 0) returns FIXED_TIME + n days."""
+    # A closure: the lambda keeps `days` alive between calls, like a private counter field.
+    days = itertools.count()
+    return lambda: FIXED_TIME + timedelta(days=next(days))
+
+
+def day(n: int) -> datetime:
+    """The time the stepping clock returns on its n-th call."""
+    return FIXED_TIME + timedelta(days=n)
+
+
+@pytest.fixture
+def dated_bank(new_uow: UnitOfWorkFactory, stepping_clock: Clock) -> Bank:
+    """A Bank over the test's ``storage`` whose clock moves one day per call."""
+    return Bank(new_uow=new_uow, clock=stepping_clock)
+
+
+@pytest.fixture
+async def dated_account(dated_bank: Bank) -> Account:
+    """Ann Smith's USD account with one entry per day (only operations call the clock).
+
+    Day 0: opened with 100.00; day 1: deposit 50.00; day 2: withdraw 30.00; day 3: deposit
+    20.00. Balance 140.00.
+    """
+    client = await dated_bank.create_client("Ann Smith")
+    account = await dated_bank.open_account(client.id, Currency.USD, usd("100.00"))
+    await dated_bank.deposit(account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
+    await dated_bank.withdraw(account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
+    await dated_bank.deposit(account.id, usd("20.00"), performed_by=SYSTEM_USER_ID)
+    return account
+
+
+@pytest.fixture
+def opened_units() -> list[InMemoryUnitOfWork]:
+    """Every unit of work ``counting_bank`` creates, in order."""
+    return []
+
+
+@pytest.fixture
+def counting_bank(storage: InMemoryStorage, opened_units: list[InMemoryUnitOfWork]) -> Bank:
+    """A Bank over the test's ``storage`` that records each unit of work it opens."""
+
+    def new_uow() -> InMemoryUnitOfWork:
+        uow = InMemoryUnitOfWork(storage)
+        opened_units.append(uow)
+        return uow
+
+    return Bank(new_uow=new_uow, clock=fixed_clock)
+
+
+async def test_statement_without_range_covers_full_history(
+    bank: Bank, opened_account: Account
+) -> None:
+    deposit = await bank.deposit(opened_account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
+    withdrawal = await bank.withdraw(opened_account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
+
+    statement = await bank.statement(opened_account.id)
+
+    assert statement.start is None
+    assert statement.end is None
+    assert statement.opening_balance == usd("0.00")
+    # The opening deposit, then the two operations: every entry the account has.
+    assert [t.type for t in statement.transactions] == [
+        TransactionType.DEPOSIT,
+        TransactionType.DEPOSIT,
+        TransactionType.WITHDRAWAL,
+    ]
+    assert [t.id for t in statement.transactions[1:]] == [deposit.id, withdrawal.id]
+    assert statement.closing_balance == (await bank.get_account(opened_account.id)).balance
+
+
+async def test_statement_contains_only_that_accounts_transactions(
+    bank: Bank, opened_account: Account, other_account: Account
+) -> None:
+    # Ann also has an EUR account, and Ben sends her money back: neither shows in her USD view.
+    eur = await bank.open_account(
+        opened_account.client_id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+    )
+    await bank.transfer(opened_account.id, other_account.id, usd("10.00"), performed_by=uuid4())
+    await bank.transfer(other_account.id, opened_account.id, usd("5.00"), performed_by=uuid4())
+
+    usd_statement = await bank.statement(opened_account.id)
+    eur_statement = await bank.statement(eur.id)
+
+    assert {t.account_id for t in usd_statement.transactions} == {opened_account.id}
+    assert [t.type for t in usd_statement.transactions] == [
+        TransactionType.DEPOSIT,
+        TransactionType.TRANSFER_OUT,
+        TransactionType.TRANSFER_IN,
+    ]
+    assert {t.account_id for t in eur_statement.transactions} == {eur.id}
+    assert eur_statement.closing_balance == Money(Decimal("50.00"), Currency.EUR)
+
+
+async def test_statement_of_unknown_account_raises_account_not_found(bank: Bank) -> None:
+    unknown_id = uuid4()
+
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
+        await bank.statement(unknown_id)
+
+
+async def test_statement_of_unknown_account_with_naive_bound_raises_account_not_found(
+    bank: Bank,
+) -> None:
+    unknown_id = uuid4()
+
+    # Naive on purpose: the account is looked up before the bounds are checked.
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
+        await bank.statement(unknown_id, start=datetime(2026, 1, 1))
+
+
+async def test_statement_with_string_account_id_raises_type_error(
+    bank: Bank, opened_account: Account
+) -> None:
+    with pytest.raises(TypeError, match=re.escape("account_id must be a UUID, not str")):
+        await bank.statement(str(opened_account.id))  # type: ignore[arg-type]  # runtime guard
+
+
+async def test_statement_reads_in_one_unit_of_work(
+    counting_bank: Bank, opened_units: list[InMemoryUnitOfWork], dated_account: Account
+) -> None:
+    # With a start, so both ledger queries (period and earlier entries) run.
+    await counting_bank.statement(dated_account.id, start=day(1))
+
+    assert len(opened_units) == 1
+
+
+async def test_statement_returns_account_period_balances_and_transactions_oldest_first(
+    dated_bank: Bank, dated_account: Account
+) -> None:
+    statement = await dated_bank.statement(dated_account.id, start=day(1))
+
+    assert statement.account.id == dated_account.id
+    assert statement.start == day(1)
+    assert statement.end is None
+    assert statement.opening_balance == usd("100.00")
+    assert [t.timestamp for t in statement.transactions] == [day(1), day(2), day(3)]
+    assert statement.total_in == usd("70.00")
+    assert statement.total_out == usd("30.00")
+    assert statement.closing_balance == usd("140.00")
+
+
+async def test_statement_with_range_includes_start_and_excludes_end(
+    dated_bank: Bank, dated_account: Account
+) -> None:
+    statement = await dated_bank.statement(dated_account.id, start=day(1), end=day(3))
+
+    # Half-open [day 1, day 3): the day 3 deposit, exactly at `end`, is left out.
+    assert [t.timestamp for t in statement.transactions] == [day(1), day(2)]
+    assert statement.closing_balance == usd("120.00")
+
+
+# `start` sits exactly on an entry's timestamp: that entry is in the period, so it must not
+# also be counted in the opening balance.
+@pytest.mark.parametrize(
+    ("start_day", "opening"), [(1, "100.00"), (3, "120.00")], ids=["day_1", "day_3"]
+)
+async def test_statement_opening_balance_sums_entries_before_start(
+    dated_bank: Bank, dated_account: Account, start_day: int, opening: str
+) -> None:
+    statement = await dated_bank.statement(dated_account.id, start=day(start_day))
+
+    assert statement.opening_balance == usd(opening)
+
+
+async def test_statement_closing_equals_opening_plus_in_minus_out(
+    dated_bank: Bank, dated_account: Account
+) -> None:
+    partner = await dated_bank.create_client("Ben Jones")
+    partner_account = await dated_bank.open_account(partner.id, Currency.USD, usd("100.00"))
+    await dated_bank.transfer(
+        dated_account.id, partner_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+    )
+    await dated_bank.transfer(
+        partner_account.id, dated_account.id, usd("5.00"), performed_by=SYSTEM_USER_ID
+    )
+
+    statement = await dated_bank.statement(dated_account.id, start=day(2))
+
+    assert statement.closing_balance == (
+        statement.opening_balance + statement.total_in - statement.total_out
+    )
+    # Account computes its balance on its own: this also catches a type counted the wrong way.
+    assert statement.closing_balance == (await dated_bank.get_account(dated_account.id)).balance
+
+
+async def test_statement_stores_bounds_in_utc(dated_bank: Bank, dated_account: Account) -> None:
+    utc_plus_2 = timezone(timedelta(hours=2))
+
+    statement = await dated_bank.statement(
+        dated_account.id, start=day(1).astimezone(utc_plus_2), end=day(3).astimezone(utc_plus_2)
+    )
+
+    # The same instants, now in UTC.
+    assert statement.start == day(1)
+    assert statement.end == day(3)
+    assert statement.start.tzinfo is UTC
+    assert statement.end.tzinfo is UTC
+
+
+NAIVE_TIME = datetime(2026, 1, 15, 9, 30)  # naive on purpose
+
+
+# The bounds are typed `datetime | None`, but parametrize values are not type-checked, so the
+# `date` case needs no type: ignore; at runtime the ledger's guard rejects it.
+@pytest.mark.parametrize(
+    ("start", "end", "error", "message"),
+    [
+        (NAIVE_TIME, None, ValueError, f"start must be timezone-aware, got {NAIVE_TIME!r}"),
+        (date(2026, 1, 15), None, TypeError, "start must be a datetime, not date"),
+        (day(2), day(1), ValueError, f"start must not be after end, got {day(2)} and {day(1)}"),
+    ],
+    ids=["naive_start", "date_start", "start_after_end"],
+)
+async def test_statement_with_invalid_bounds_raises(
+    bank: Bank,
+    opened_account: Account,
+    start: datetime | None,
+    end: datetime | None,
+    error: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        await bank.statement(opened_account.id, start=start, end=end)
+
+
+# Balances report (CR 08).
+
+
+async def test_balances_report_lists_every_client_with_accounts_in_order(bank: Bank) -> None:
+    ann = await bank.create_client("Ann Smith")
+    ben = await bank.create_client("Ben Jones")  # no accounts: still in the report
+    usd_account = await bank.open_account(ann.id, Currency.USD, usd("100.00"))
+    eur_account = await bank.open_account(
+        ann.id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+    )
+
+    report = await bank.balances_report()
+
+    assert [entry.client.id for entry in report.clients] == [ann.id, ben.id]
+    assert [[account.id for account in entry.accounts] for entry in report.clients] == [
+        [usd_account.id, eur_account.id],
+        [],
+    ]
+    assert [account.balance for account in report.clients[0].accounts] == [
+        usd("100.00"),
+        Money(Decimal("50.00"), Currency.EUR),
+    ]
+
+
+async def test_balances_report_totals_balances_per_currency(
+    bank: Bank, opened_account: Account, other_account: Account
+) -> None:
+    await bank.open_account(
+        opened_account.client_id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+    )
+    await bank.deposit(other_account.id, usd("25.50"), performed_by=SYSTEM_USER_ID)
+
+    report = await bank.balances_report()
+
+    assert report.totals == {
+        Currency.USD: usd("225.50"),
+        Currency.EUR: Money(Decimal("50.00"), Currency.EUR),
+    }
+
+
+async def test_balances_report_of_empty_bank_is_empty(bank: Bank) -> None:
+    report = await bank.balances_report()
+
+    assert report.clients == ()
+    assert report.totals == {}
+
+
+async def test_balances_report_reads_in_one_unit_of_work(
+    bank: Bank, counting_bank: Bank, opened_units: list[InMemoryUnitOfWork]
+) -> None:
+    # Two clients, one with an account: one block per read would open more than one unit.
+    client = await bank.create_client("Ann Smith")
+    await bank.create_client("Ben Jones")
+    await bank.open_account(client.id, Currency.USD, usd("100.00"))
+
+    await counting_bank.balances_report()
+
+    assert len(opened_units) == 1

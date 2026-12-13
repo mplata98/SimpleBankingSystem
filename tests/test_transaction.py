@@ -123,6 +123,25 @@ def test_signed_amount_is_positive_for_credits_and_negative_for_debits(
     assert typed.signed_amount == usd(expected)
 
 
+@pytest.mark.parametrize(
+    ("transaction_type", "expected"),
+    [
+        (TransactionType.DEPOSIT, True),
+        (TransactionType.TRANSFER_IN, True),
+        (TransactionType.WITHDRAWAL, False),
+        (TransactionType.TRANSFER_OUT, False),
+        (TransactionType.CLOSING_PAYOUT, False),
+    ],
+    ids=["deposit", "transfer_in", "withdrawal", "transfer_out", "closing_payout"],
+)
+def test_is_credit_only_for_deposit_and_transfer_in(
+    transaction: Transaction, transaction_type: TransactionType, expected: bool
+) -> None:
+    typed = dataclasses.replace(transaction, type=transaction_type)
+
+    assert typed.is_credit is expected
+
+
 # ---------- repr and str ----------
 
 

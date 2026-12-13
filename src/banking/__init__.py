@@ -22,6 +22,8 @@ from banking.exceptions import (
     SameAccountTransferError,
 )
 from banking.money import Currency, Money, require_positive
+from banking.report import BalancesReport, ClientBalances
+from banking.statement import Statement
 from banking.transaction import Transaction, TransactionType
 
 # Single source of truth for the version is pyproject.toml (bumped by release-please);
@@ -34,9 +36,11 @@ __all__ = [
     "AccountClosedError",
     "AccountNotFoundError",
     "AccountStatus",
+    "BalancesReport",
     "Bank",
     "BankingError",
     "Client",
+    "ClientBalances",
     "ClientNotFoundError",
     "ClientStatus",
     "Currency",
@@ -47,6 +51,7 @@ __all__ = [
     "InvalidTransferTitleError",
     "Money",
     "SameAccountTransferError",
+    "Statement",
     "Transaction",
     "TransactionType",
     "__version__",
