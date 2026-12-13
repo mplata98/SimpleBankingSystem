@@ -18,6 +18,8 @@ from banking.exceptions import (
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
+    InvalidTransferTitleError,
+    SameAccountTransferError,
 )
 from banking.money import Currency, Money, require_positive
 from banking.transaction import Transaction, TransactionType
@@ -42,7 +44,9 @@ __all__ = [
     "InsufficientFundsError",
     "InvalidAmountError",
     "InvalidClientNameError",
+    "InvalidTransferTitleError",
     "Money",
+    "SameAccountTransferError",
     "Transaction",
     "TransactionType",
     "__version__",

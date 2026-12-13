@@ -47,12 +47,12 @@ class InvalidClientNameError(BankingError):
 
 
 class InsufficientFundsError(BankingError):
-    """A debit (a withdrawal, later a transfer) is larger than the account balance."""
+    """A debit (a withdrawal or a transfer) is larger than the account balance."""
 
     # Keyword-only (the bare *): both arguments are Money, so swapping them positionally would
     # type-check and silently produce a wrong message.
     def __init__(self, *, balance: "Money", requested: "Money") -> None:
-        # The wording names no operation: transfers (CR 07) raise the same error.
+        # The wording names no operation: withdrawals and transfers raise the same error.
         super().__init__(f"Insufficient funds: requested {requested}, balance is {balance}")
         self.balance = balance
         self.requested = requested
@@ -64,6 +64,23 @@ class AccountClosedError(BankingError):
     def __init__(self, account_id: UUID) -> None:
         super().__init__(f"Account {account_id} is closed")
         self.account_id = account_id
+
+
+class SameAccountTransferError(BankingError):
+    """A transfer named the same account as sender and receiver."""
+
+    def __init__(self, account_id: UUID) -> None:
+        super().__init__(f"Cannot transfer from account {account_id} to itself")
+        self.account_id = account_id
+
+
+class InvalidTransferTitleError(BankingError):
+    """A transfer title is not acceptable: empty after stripping, or too long."""
+
+    def __init__(self, reason: str) -> None:
+        # The title is left out on purpose: it is free text and may hold personal data.
+        super().__init__(f"Invalid transfer title: {reason}")
+        self.reason = reason
 
 
 # The not-found messages hold the ID only: no names (personal data), and from CR 10 the API

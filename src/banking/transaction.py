@@ -17,6 +17,9 @@ type Clock = Callable[[], datetime]
 SYSTEM_USER_ID: Final = UUID(int=0)
 """performed_by for operations until authentication exists (CR 11): the nil UUID."""
 
+MAX_TITLE_LENGTH: Final = 140
+"""Maximum length of a transfer title, counted after stripping surrounding whitespace."""
+
 
 def utc_now() -> datetime:
     """Return the current time as a timezone-aware UTC datetime (the default clock)."""
@@ -28,8 +31,8 @@ class TransactionType(StrEnum):
 
     DEPOSIT = "DEPOSIT"
     WITHDRAWAL = "WITHDRAWAL"
-    TRANSFER_IN = "TRANSFER_IN"  # CR 07
-    TRANSFER_OUT = "TRANSFER_OUT"  # CR 07
+    TRANSFER_IN = "TRANSFER_IN"
+    TRANSFER_OUT = "TRANSFER_OUT"
     CLOSING_PAYOUT = "CLOSING_PAYOUT"  # CR 14
 
 
@@ -59,8 +62,8 @@ class Transaction:
     balance_after: Money
     performed_by: UUID  # user ID; SYSTEM_USER_ID until CR 11
     id: UUID = field(default_factory=uuid4)
-    transfer_id: UUID | None = None  # CR 07
-    title: str | None = None  # CR 07
+    transfer_id: UUID | None = None  # shared by a transfer's two entries
+    title: str | None = None  # a transfer's title
 
     def __post_init__(self) -> None:
         """Check the timestamp, the one field that comes from injected code (the clock)."""

@@ -275,6 +275,17 @@ storage error halfway through an operation). Inject it the way production code i
 [`tests/test_bank.py`](../../tests/test_bank.py). Fail each write in turn, so the test catches a
 non-atomic implementation whichever write it does first.
 
+A transfer makes four writes (two balance updates, two ledger entries), so "fail each write"
+becomes "fail write N of the whole operation", for N = 1 to 4. `WriteCounter` and
+`CountingUnitOfWork` in [`tests/test_bank.py`](../../tests/test_bank.py) do that: the test
+creates one counter and the factory shares it with every unit of work it makes
+(`Bank(new_uow=lambda: CountingUnitOfWork(storage, writes=writes))`), and
+`test_transfer_stores_nothing_when_any_write_fails` is parametrized over `fail_at`. Because the
+count spans units of work, a `Bank` that (wrongly) split the transfer into two units of work
+fails at writes 3 and 4 for the right reason: the sender's half is already stored. A counter per
+unit of work would never reach write 3, the transfer would succeed, and pytest would report only
+`DID NOT RAISE`, which points at the fake instead of the missing atomicity.
+
 Time is the one you'll hit here, since transactions record a timestamp. The best fix is to
 **pass the clock in**. `Account.deposit` and `Account.withdraw` take a
 keyword-only `clock: Clock = utc_now` parameter, where `Clock` is `Callable[[], datetime]`: any

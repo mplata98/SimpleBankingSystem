@@ -101,7 +101,7 @@ class Account:
 
     @property
     def balance(self) -> Money:
-        """Current balance. Changes only through deposit() and withdraw()."""
+        """Current balance. Changes only through deposit(), withdraw() and transfer_to()."""
         return self._balance
 
     def deposit(
@@ -109,10 +109,18 @@ class Account:
     ) -> Transaction: ...
 ```
 
-There is no `@balance.setter`: money moves only through the domain verbs `deposit()` and
-`withdraw()`, and each one returns the `Transaction` it produced, so every balance change leaves a
-record. Returning `self._balance` directly is safe because `Money` is immutable; no defensive copy
-is needed.
+There is no `@balance.setter`: money moves only through the domain verbs `deposit()`,
+`withdraw()` and `transfer_to()`, and each one returns the `Transaction`(s) it produced, so every
+balance change leaves a record. Returning `self._balance` directly is safe because `Money` is
+immutable; no defensive copy is needed.
+
+**Private means "this class", not "this instance".** `Account.transfer_to` changes two
+balances, its own and the receiver's, so it writes `receiver._balance`. That is fine: a leading
+underscore means "internal to this class (or module)", not "only through `self`", and Python
+enforces nothing anyway ([PEP 8, naming](https://peps.python.org/pep-0008/#descriptive-naming-styles)).
+Java's `private` is class-scoped in the same way: a method may read `other.balance` of another
+instance of its own class. The alternative, a public setter so a service could change both
+balances, would let any code bypass the rules.
 
 **DON'T** add a `@x.setter` unless outside code genuinely needs to assign the value.
 
@@ -329,7 +337,7 @@ class BankingError(Exception):
     """Base class for all banking errors."""
 
 class InsufficientFundsError(BankingError):
-    """A debit (a withdrawal, later a transfer) is larger than the account balance."""
+    """A debit (a withdrawal or a transfer) is larger than the account balance."""
 
     def __init__(self, *, balance: Money, requested: Money) -> None:
         super().__init__(f"Insufficient funds: requested {requested}, balance is {balance}")
@@ -341,7 +349,7 @@ This is the real one from [`exceptions.py`](../../src/banking/exceptions.py). Tw
 
 - The arguments are **keyword-only** (the bare `*`): both are `Money`, so swapping them
   positionally would type-check and silently produce a wrong message.
-- The message names **no operation**: withdrawals and (later) transfers raise the same error, so
+- The message names **no operation**: withdrawals and transfers raise the same error, so
   "cannot withdraw" would be wrong for half of its uses. The caller already knows what it called.
 
 **DO** end exception names with `Error`.

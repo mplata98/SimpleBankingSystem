@@ -7,6 +7,7 @@ from uuid import UUID
 
 from banking.account import Account
 from banking.client import Client
+from banking.exceptions import SameAccountTransferError
 from banking.money import Currency, Money
 from banking.transaction import SYSTEM_USER_ID, Clock, Transaction, utc_now
 from banking.unit_of_work import UnitOfWorkFactory
@@ -37,9 +38,10 @@ class Bank:
     are. Returned clients and accounts are snapshots: changing one changes nothing stored; call a
     Bank method instead.
 
-    Deposits and withdrawals on one account run one at a time (each account has an
-    asyncio.Lock); operations on different accounts run concurrently. The locks live in this
-    object, so use one Bank per storage, in one event loop.
+    Deposits, withdrawals and transfers on one account run one at a time (each account has an
+    asyncio.Lock; a transfer holds both accounts' locks, taken in sorted ID order); operations
+    on different accounts run concurrently. The locks live in this object, so use one Bank per
+    storage, in one event loop.
     """
 
     def __init__(self, *, new_uow: UnitOfWorkFactory, clock: Clock = utc_now) -> None:
@@ -192,6 +194,77 @@ class Bank:
             InsufficientFundsError: If money is larger than the balance.
         """
         return await self._change_balance(Account.withdraw, account_id, money, performed_by)
+
+    async def transfer(
+        self,
+        from_account_id: UUID,
+        to_account_id: UUID,
+        money: Money,
+        *,
+        performed_by: UUID,
+        title: str | None = None,
+    ) -> Transaction:
+        """Move money between two accounts in one currency; return the sender's TRANSFER_OUT.
+
+        Double entry: a TRANSFER_OUT on the sender and a TRANSFER_IN on the receiver, sharing one
+        transfer_id and the title. Both balances and both entries are stored in one unit of work:
+        all four writes happen, or none. The receiver's TRANSFER_IN is not returned (it holds the
+        receiver's balance and name); it is in the ledger. performed_by is the user who made the
+        transfer (SYSTEM_USER_ID until CR 11). Both accounts' locks are held, taken in sorted
+        ID order, so opposite transfers can't deadlock.
+
+        Raises:
+            TypeError: If an account ID or performed_by is not a UUID, money is not Money, or
+                title is neither a str nor None.
+            ValueError: If the clock does not return a UTC datetime.
+            SameAccountTransferError: If from_account_id equals to_account_id.
+            AccountNotFoundError: If either account does not exist (the sender is looked up first).
+            InvalidTransferTitleError: If title is empty after stripping or longer than 140
+                characters.
+            AccountClosedError: If either account is closed.
+            CurrencyMismatchError: If money is not in both accounts' currency.
+            InvalidAmountError: If money is zero or negative, or the receiver's balance would
+                exceed MAX_AMOUNT.
+            InsufficientFundsError: If money is larger than the sender's balance.
+        """
+        _require_uuid(from_account_id, "from_account_id")
+        _require_uuid(to_account_id, "to_account_id")
+        _require_uuid(performed_by, "performed_by")
+        if from_account_id == to_account_id:
+            # Before the locks: asyncio.Lock is not reentrant, so taking this account's lock
+            # twice would wait forever.
+            raise SameAccountTransferError(from_account_id)
+        # Every transfer takes the two locks in the same global order (the smaller UUID first),
+        # so A->B and B->A can never each hold one lock and wait for the other: no deadlock.
+        first, second = sorted((from_account_id, to_account_id))
+        # Both locks enclose the whole unit of work, including its commit (listed first, so
+        # released last), exactly as in _change_balance.
+        async with (
+            self._lock_for(first),
+            self._lock_for(second),
+            self._new_uow() as uow,
+        ):
+            sender = await uow.accounts.get(from_account_id)
+            receiver = await uow.accounts.get(to_account_id)
+            # The owners, loaded each time: each entry records its own client's current name.
+            sender_client = await uow.clients.get(sender.client_id)
+            receiver_client = await uow.clients.get(receiver.client_id)
+            # Sync domain call: every check runs before anything is staged.
+            outgoing, incoming = sender.transfer_to(
+                receiver,
+                money,
+                client=sender_client,
+                receiver_client=receiver_client,
+                performed_by=performed_by,
+                title=title,
+                clock=self._clock,
+            )
+            # Four staged writes, one commit: all or nothing.
+            await uow.accounts.update(sender)
+            await uow.accounts.update(receiver)
+            await uow.transactions.append(outgoing)
+            await uow.transactions.append(incoming)
+        return outgoing
 
     async def _change_balance(
         self,

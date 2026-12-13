@@ -1,5 +1,6 @@
 """Account: a client's money in one currency, and the statuses an account can have."""
 
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Final, Self, override
@@ -11,9 +12,11 @@ from banking.exceptions import (
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
+    InvalidTransferTitleError,
+    SameAccountTransferError,
 )
 from banking.money import Currency, Money, require_positive
-from banking.transaction import Clock, Transaction, TransactionType, utc_now
+from banking.transaction import MAX_TITLE_LENGTH, Clock, Transaction, TransactionType, utc_now
 
 
 class AccountStatus(StrEnum):
@@ -24,7 +27,9 @@ class AccountStatus(StrEnum):
 
 
 class Account:
-    """A client's account in one currency. The balance changes only through deposit/withdraw.
+    """A client's account in one currency.
+
+    The balance changes only through deposit/withdraw/transfer_to.
 
     Raises (on construction):
         TypeError: If client_id is not a UUID or currency is not a Currency.
@@ -93,7 +98,7 @@ class Account:
 
     @property
     def balance(self) -> Money:
-        """Current balance. Changes only through deposit() and withdraw()."""
+        """Current balance. Changes only through deposit(), withdraw() and transfer_to()."""
         # Money is immutable, so handing out the stored object needs no defensive copy.
         return self._balance
 
@@ -146,6 +151,77 @@ class Account:
             TransactionType.WITHDRAWAL, money, self._balance - money, client, performed_by, clock
         )
 
+    def transfer_to(
+        self,
+        receiver: "Account",
+        money: Money,
+        *,
+        client: Client,
+        receiver_client: Client,
+        performed_by: UUID,
+        title: str | None = None,
+        clock: Clock = utc_now,
+    ) -> tuple[Transaction, Transaction]:
+        """Move money from this account to ``receiver``; return ``(outgoing, incoming)``.
+
+        Double entry: a TRANSFER_OUT on this account and a TRANSFER_IN on the receiver, with one
+        shared transfer_id, timestamp and title. Neither account stores them (the ledger does).
+        ``client`` owns this account, ``receiver_client`` owns the receiver; their current names
+        are recorded. Either both balances change or neither does.
+
+        Raises:
+            TypeError: If receiver is not an Account, money is not Money, a client is not a
+                Client, or title is neither a str nor None.
+            ValueError: If a client does not own its account, or the clock does not return a
+                UTC datetime.
+            SameAccountTransferError: If receiver is this account.
+            InvalidTransferTitleError: If title is empty after stripping or longer than
+                MAX_TITLE_LENGTH (140) characters.
+            AccountClosedError: If either account is closed.
+            CurrencyMismatchError: If money is not in both accounts' currency.
+            InvalidAmountError: If money is zero or negative, or the receiver's balance would
+                exceed MAX_AMOUNT.
+            InsufficientFundsError: If money is larger than this account's balance.
+        """
+        if not isinstance(receiver, Account):
+            raise TypeError(f"Transfers need an Account receiver, not {type(receiver).__name__}")
+        if receiver.id == self.id:
+            # Public method: one account passed twice would add and subtract on one balance.
+            raise SameAccountTransferError(self.id)
+        checked_title = _validated_title(title)
+        self._check_operation(money, client)
+        receiver._check_operation(money, receiver_client)
+        if money > self._balance:
+            raise InsufficientFundsError(balance=self._balance, requested=money)
+        sender_after = self._balance - money
+        receiver_after = receiver._balance + money  # Money raises above MAX_AMOUNT
+        timestamp = clock()  # one moment for both entries
+        transfer_id = uuid4()
+        outgoing = self._entry(
+            transaction_type=TransactionType.TRANSFER_OUT,
+            money=money,
+            balance_after=sender_after,
+            client=client,
+            performed_by=performed_by,
+            timestamp=timestamp,
+            transfer_id=transfer_id,
+            title=checked_title,
+        )
+        incoming = receiver._entry(
+            transaction_type=TransactionType.TRANSFER_IN,
+            money=money,
+            balance_after=receiver_after,
+            client=receiver_client,
+            performed_by=performed_by,
+            timestamp=timestamp,
+            transfer_id=transfer_id,
+            title=checked_title,
+        )
+        # Every check passed and both entries exist: nothing can fail any more.
+        self._balance = sender_after
+        receiver._balance = receiver_after
+        return outgoing, incoming
+
     @override
     def __repr__(self) -> str:
         # Enum members are written by hand: an enum's own repr is <AccountStatus.OPEN: 'OPEN'>.
@@ -189,26 +265,75 @@ class Account:
         performed_by: UUID,
         clock: Clock,
     ) -> Transaction:
-        """Build the transaction, then change the balance: the only writer of ``_balance``.
+        """Build the transaction, then change the balance (deposit and withdraw).
 
-        Building first means any failure (for example a clock that returns a non-UTC time)
-        leaves the account exactly as it was, with nothing to roll back.
+        The writers of ``_balance`` are this method and ``transfer_to``. Building first means
+        any failure (for example a clock that returns a non-UTC time) leaves the account exactly
+        as it was, with nothing to roll back.
         """
-        transaction = Transaction(
+        transaction = self._entry(
+            transaction_type=transaction_type,
+            money=money,
+            balance_after=new_balance,
+            client=client,
+            performed_by=performed_by,
+            timestamp=clock(),
+        )
+        self._balance = new_balance
+        return transaction
+
+    def _entry(
+        self,
+        *,
+        transaction_type: TransactionType,
+        money: Money,
+        balance_after: Money,
+        client: Client,
+        performed_by: UUID,
+        timestamp: datetime,
+        transfer_id: UUID | None = None,
+        title: str | None = None,
+    ) -> Transaction:
+        """Build a ledger entry for this account. Changes nothing.
+
+        Keyword-only: money and balance_after are both Money, so a positional swap would
+        type-check and record the balance as the amount.
+        """
+        return Transaction(
             account_id=self.id,
             client_id=client.id,
             client_name=client.name,
             type=transaction_type,
             amount=money,
-            timestamp=clock(),
-            balance_after=new_balance,
+            timestamp=timestamp,
+            balance_after=balance_after,
             performed_by=performed_by,
+            transfer_id=transfer_id,
+            title=title,
         )
-        self._balance = new_balance
-        return transaction
 
 
 def _require_client(client: Client) -> None:
     """Raise TypeError if ``client`` is not a Client (guards untyped callers)."""
     if not isinstance(client, Client):
         raise TypeError(f"client must be a Client, not {type(client).__name__}")
+
+
+def _validated_title(title: str | None) -> str | None:
+    """Return the title stripped of surrounding whitespace (None stays None), or raise.
+
+    Raises:
+        TypeError: If title is neither a str nor None.
+        InvalidTransferTitleError: If title is empty after stripping or longer than
+            MAX_TITLE_LENGTH (140) characters.
+    """
+    if title is None:
+        return None
+    if not isinstance(title, str):
+        raise TypeError(f"Transfer title must be a str or None, not {type(title).__name__}")
+    stripped = title.strip()
+    if not stripped:
+        raise InvalidTransferTitleError("must not be empty; pass None for no title")
+    if len(stripped) > MAX_TITLE_LENGTH:
+        raise InvalidTransferTitleError(f"must be at most {MAX_TITLE_LENGTH} characters")
+    return stripped
