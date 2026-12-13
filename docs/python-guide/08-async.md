@@ -241,6 +241,13 @@ each account gets its lock the first time it is used. Java developers reach for
 `ConcurrentHashMap.computeIfAbsent` here; it isn't needed, because there is no `await` between
 "not there" and "inserted", so no other task can run in between.
 
+**DON'T** let untrusted keys create entries in a registry that never shrinks. The locks are never
+removed (removing one that a waiting task still holds would be a bug), so a lock for every random
+ID an HTTP caller sends would grow memory without limit. `Bank` therefore checks that the account
+exists, in its own short unit of work, *before* it takes the lock (`_require_accounts_exist` in
+[`bank.py`](../../src/banking/bank.py)). That check-then-act is safe only because accounts are
+never deleted: "exists" can't turn false before the lock is held.
+
 **DON'T** re-acquire a lock you already hold. `asyncio.Lock` is **not reentrant** (unlike Java's
 `ReentrantLock` or `synchronized`): a task that holds an account's lock and calls another method
 that takes the same lock waits for itself forever. Inside a locked block, call the synchronous
@@ -551,9 +558,15 @@ Two more tools in that test:
 
 ```python
 async def test_concurrent_opposite_transfers_do_not_deadlock(
-    bank: Bank, racing_bank: Bank, opened_account: Account, other_account: Account
+    bank: Bank,
+    racing_bank: Bank,
+    opened_account: Account,
+    opened_other_account: Account,
 ) -> None:
-    pairs = ((opened_account.id, other_account.id), (other_account.id, opened_account.id))
+    pairs = (
+        (opened_account.id, opened_other_account.id),
+        (opened_other_account.id, opened_account.id),
+    )
 
     # A hang guard: a deadlock fails the test instead of freezing the suite.
     async with asyncio.timeout(1):
@@ -566,7 +579,7 @@ async def test_concurrent_opposite_transfers_do_not_deadlock(
         )
 
     assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(other_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id)).balance == usd("100.00")
 ```
 
 `asyncio.timeout(1)` turns a deadlock into a failing test (`TimeoutError`) instead of a frozen

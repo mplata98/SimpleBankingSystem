@@ -69,8 +69,10 @@ The URL is right, but no client has that ID.
 The URL is right, but no account has that ID. (From CR 11, an account that exists but isn't
 yours gives the same answer, so the API never reveals which IDs exist.)
 
-- **Returned by:** `GET /api/v1/accounts/{account_id}`; from CR 10 also the money and statement
-  endpoints.
+- **Returned by:** `GET /api/v1/accounts/{account_id}`,
+  `POST /api/v1/accounts/{account_id}/deposits`, `POST /api/v1/accounts/{account_id}/withdrawals`,
+  `GET /api/v1/accounts/{account_id}/statement`, `POST /api/v1/transfers` (the sender or the
+  receiver; the sender is checked first).
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f not found`
 
 ## 405 Method Not Allowed
@@ -97,14 +99,16 @@ resource. The same request could succeed later, once the state has changed.
 A withdrawal or transfer asks for more money than the account holds. The balance may reach
 exactly zero, never below.
 
-- **Returned by:** from CR 10 (withdrawals and transfers).
+- **Returned by:** `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers`.
 - **Example `detail`:** `Insufficient funds: requested 150.00 USD, balance is 100.00 USD`
 
 ### `account_closed`
 
 The operation needs an open account, and this one is closed.
 
-- **Returned by:** from CR 10 (money operations); accounts can be closed from CR 14.
+- **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
+  `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers` (the sender or the
+  receiver). Accounts can be closed from CR 14.
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f is closed`
 
 ## 422 Unprocessable Content
@@ -122,6 +126,17 @@ rule ran. Examples: a required field is missing, a field has the wrong JSON type
 field was sent (often a typo such as `initial_balanse`), an amount is not decimal text, a
 currency is not `USD`, `EUR` or `PLN`, or an ID in the URL is not a UUID.
 
+For the statement's `from` and `to` query parameters it also covers: a bound without a time zone
+(including a date without a time, such as `2026-01-01`), text that is not a datetime, a bound
+outside the years 1 to 9999 once converted to UTC (such as `0001-01-01T00:00:00+01:00`), `from`
+after `to`, and an unknown query parameter (a typo such as `form`, or `start` / `end`, which are
+the response's field names, not parameter names). Notes on query strings:
+
+- A `+` in a time zone offset must be sent as `%2B`, or use `Z` for UTC. A raw `+` in a URL
+  reads as a space, so the value is no longer a valid datetime.
+- An empty `?from=` is an error, not "no bound". Leave the parameter out for no bound.
+- A repeated parameter (`?from=a&from=b`) uses the last value.
+
 This is the only problem with an `errors` list. Each entry has:
 
 - `loc`: where the problem is, for example `["body", "name"]` or `["path", "client_id"]`;
@@ -132,25 +147,28 @@ The value you sent is never copied into `errors` (names are personal data). Some
 single character of it, though; for example, a malformed UUID gives
 ``Input should be a valid UUID, invalid character: found `n` at 0`` for the ID `not-a-uuid`.
 
-- **Returned by:** every endpoint that takes path parameters or a body.
+- **Returned by:** every endpoint that takes path or query parameters or a body.
 - **Example `detail`:** `The request is not valid; see errors.`
 - **Example `errors`:** `[{"loc": ["body", "name"], "msg": "Field required", "type": "missing"}]`
 
 ### `invalid_amount`
 
 The amount has the right shape (decimal text such as `"100.50"`), but breaks a rule: more than
-two decimal places, a negative opening balance, above the maximum of `999999999999999.99`, or
-(from CR 10) zero or negative for a deposit, withdrawal or transfer.
+two decimal places, a negative opening balance, above the maximum of `999999999999999.99`
+(including a deposit or transfer that would take the balance above it), or zero or negative for
+a deposit, withdrawal or transfer.
 
-- **Returned by:** `POST /api/v1/clients/{client_id}/accounts`; from CR 10 also the money
-  endpoints.
+- **Returned by:** `POST /api/v1/clients/{client_id}/accounts`,
+  `POST /api/v1/accounts/{account_id}/deposits`, `POST /api/v1/accounts/{account_id}/withdrawals`,
+  `POST /api/v1/transfers`.
 - **Example `detail`:** `Invalid amount 10.001: more than 2 decimal places`
 
 ### `currency_mismatch`
 
 The amount is in a different currency than the account. There are no exchange rates.
 
-- **Returned by:** from CR 10 (deposits, withdrawals and transfers).
+- **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
+  `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers`.
 - **Example `detail`:** `Currency mismatch: cannot combine USD with EUR`
 
 ### `invalid_client_name`
@@ -165,16 +183,16 @@ spaces around it. The name itself is not repeated in the message.
 ### `invalid_transfer_title`
 
 The transfer title is empty (or only spaces), or longer than 140 characters. Leave the title out
-if you don't want one.
+(or send `null`) if you don't want one.
 
-- **Returned by:** from CR 10 (transfers).
+- **Returned by:** `POST /api/v1/transfers`.
 - **Example `detail`:** `Invalid transfer title: must be at most 140 characters`
 
 ### `same_account_transfer`
 
 The transfer names the same account as sender and receiver.
 
-- **Returned by:** from CR 10 (transfers).
+- **Returned by:** `POST /api/v1/transfers`.
 - **Example `detail`:** `Cannot transfer from account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f to itself`
 
 ## 500 Internal Server Error

@@ -3,8 +3,8 @@
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
 > accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
-> reports) and CR 09 (API foundation, errors and client endpoints) are implemented; the rest is
-> planned.
+> reports), CR 09 (API foundation, errors and client endpoints) and CR 10 (API for money
+> operations, statements and reports) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -67,13 +67,19 @@ src/banking/
     ├── idempotency.py       # Idempotency-Key handling                          (CR 12)
     ├── routes/              # one router per URL prefix
     │   ├── clients.py       # /clients: create, list, get, rename, open an account
-    │   └── accounts.py      # /accounts: get an account
-    │                        #   later: auth, me, transfers, admin
+    │   ├── accounts.py      # /accounts: get an account, deposit, withdraw, statement
+    │   ├── transfers.py     # /transfers: move money between two accounts
+    │   └── admin.py         # /admin: balances report
+    │                        #   later: auth, me
     └── schemas/             # Pydantic schemas, grouped per resource
         ├── problems.py      # ErrorCode (StrEnum), FieldError, Problem
-        ├── money.py         # AmountIn (request amount text), MoneyOut
+        ├── money.py         # AmountIn (request amount text), MoneyIn, MoneyOut
         ├── clients.py       # ClientCreate, ClientRename, ClientOut
-        └── accounts.py      # AccountOpen, AccountOut
+        ├── accounts.py      # AccountOpen, AccountOut
+        ├── transactions.py  # TransactionOut
+        ├── transfers.py     # TransferCreate
+        ├── statements.py    # UtcBound, StatementQuery, StatementOut
+        └── reports.py       # ClientBalancesOut, BalancesReportOut
 ```
 
 ## Domain model
@@ -194,16 +200,17 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - **`Bank.transfer(from_account_id, to_account_id, money, *, performed_by, title=None)`
     returns only the sender's `TRANSFER_OUT`.** It carries the `transfer_id`; the `TRANSFER_IN`
     holds the receiver's balance and name, which the sender must not see, so it stays in the
-    ledger. CR 10's criterion reads "returns both transactions / the transfer ID (201)"; this
-    satisfies the transfer-ID reading (the owner may decide otherwise there).
+    ledger. `POST /transfers` returns the same entry (CR 10): its `transfer_id` is "the transfer
+    ID" of CR 10's criterion, and the receiver's `TRANSFER_IN` is never shown to the sender.
 - **Statement:** per account, optional date range, opening balance, transactions oldest first,
   totals in and out, closing balance. There is no combined cross-currency statement. Details
   (implemented in `statement.py` and `bank.py`, CR 08):
   - **`await bank.statement(account_id, *, start=None, end=None)`**, bounds keyword-only. The
     period is the ledger query's: timezone-aware `datetime`s in any zone, half-open
     `[start, end)`, so consecutive periods never overlap. The `Statement` stores the bounds
-    converted to UTC (`tzinfo is UTC`, like `Transaction`). Dates ("which day, in whose time
-    zone") are left to the API (CR 10). Without bounds it covers the whole history.
+    converted to UTC (`tzinfo is UTC`, like `Transaction`). The API takes datetimes too, not
+    dates (CR 10): "which day, in whose time zone" depends on the customer, and a client can
+    send `2026-01-01T00:00:00+01:00`. Without bounds it covers the whole history.
   - **A frozen, slotted, `kw_only` dataclass** with only the inputs as fields: `account`, `start`,
     `end`, `opening_balance`, `transactions` (a `tuple`, because `frozen` is shallow). `account`
     is the snapshot read in the same unit of work: `account.balance` is the balance *then*,
@@ -217,7 +224,10 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     `[start, end)` tile the ledger, so an entry exactly at `start` is counted once.
   - **Check order:** ID guard, account lookup (`AccountNotFoundError`), then the bounds (checked
     by the period query, which runs first so errors name the right bound). Bad bounds raise
-    `TypeError` / `ValueError`: programming errors at this level; CR 10 rejects them with 422 first.
+    `TypeError` / `ValueError`: programming errors at this level. The API rejects every bad
+    bound with `422 validation_error` before `Bank` is called (CR 10): a naive bound, `from`
+    after `to`, and a bound with no UTC equivalent, which the schema converts to UTC itself, so
+    `Bank`'s own conversion can't raise `OverflowError` (a 500) on HTTP input.
   - **The statement only validates what keeps it truthful**, all as `ValueError` (only `Bank`
     builds one): UTC bounds, an opening balance in the account's currency, and no transaction of
     another account. The last check is what makes "no combined statement" structural.
@@ -268,7 +278,10 @@ Details (implemented in `bank.py`, CR 05):
   never imports `banking.in_memory`.
 - **One unit of work per method, reads included.** Every method is a single
   `async with self._new_uow() as uow:` block. A read-only block stages nothing, so its commit is a
-  no-op. `open_account` stages the account and its opening `DEPOSIT` in the same block.
+  no-op. `open_account` stages the account and its opening `DEPOSIT` in the same block. (Since
+  CR 10, `deposit`, `withdraw` and `transfer` first run one extra read-only block, the existence
+  check before locking; all their writes are still in one block. See
+  [Concurrency](#concurrency).)
 - **Snapshots are returned.** Reads return the repository's copies; `create_client`,
   `rename_client` and `open_account` return the object they built or changed, which is safe
   because storage holds a deep copy. Changing a returned object changes nothing stored.
@@ -374,14 +387,24 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
 - **Lock registry.** `self._locks = defaultdict(asyncio.Lock)`, read through `_lock_for(account_id)`.
   A lock is created the first time an account ID is used (no `await` between the lookup and the
   insert, so two tasks can't both create one) and is never removed: removing a lock that a
-  waiting task still holds would let two tasks into the "same" critical section. An unknown ID
-  also leaves an entry behind; CR 10 decides whether to check existence before locking.
+  waiting task still holds would let two tasks into the "same" critical section.
+- **Existence check before locking (CR 10).** HTTP callers can send any `UUID`, and a lock for
+  an unknown ID would stay in the registry for good. So `_require_accounts_exist(*account_ids)`
+  looks the accounts up in its own short, read-only unit of work *before* any lock is taken
+  (`_change_balance` and `transfer`, after the same-account check). The registry is then bounded
+  by the number of accounts. **Two units of work, not one wrapped around the lock:** with a
+  database at snapshot isolation (`REPEATABLE READ`), the snapshot starts at the first read,
+  *before* the lock wait, so the locked section would read a stale balance: a lost update. So the
+  shape is a short read-only unit, then the lock, then a fresh unit inside it. This check-then-act
+  is only safe because the fact it checks can never become false: accounts are never deleted (CR
+  14 closes, CR 15 anonymises, both keep the ID). The lookups inside the locked block stay: they
+  load the copies that get changed.
 - **The lock encloses the commit.** One `async with (self._lock_for(account_id), self._new_uow() as uow):`.
   Managers are exited in reverse order, so the unit of work commits before the lock is released;
   the other way round, the next waiter could read the balance before this change is committed.
-- **Check order:** ID guards, then the lock, then the unit of work, the account lookup
-  (`AccountNotFoundError`), the owner lookup, and the domain checks. So an unknown account is
-  reported before invalid money.
+- **Check order:** ID guards, the existence check (`AccountNotFoundError`), then the lock, the
+  unit of work, the account lookup, the owner lookup, and the domain checks. So an unknown
+  account is reported before invalid money.
 - **The owner is loaded for every operation**, so the transaction records the client's current
   name, and `Bank` passes its clock.
 - **Locks live in the `Bank`:** use one `Bank` per storage and per event loop (an `asyncio.Lock`
@@ -396,9 +419,10 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   `SameAccountTransferError`), because the same non-reentrant lock taken twice would hang. Then
   `first, second = sorted((from_account_id, to_account_id))` and one
   `async with (self._lock_for(first), self._lock_for(second), self._new_uow() as uow):`, so both
-  locks enclose the commit. Check order: ID guards, same account, locks, unit of work, sender
-  lookup, receiver lookup, owner lookups, domain checks (an unknown sender is reported before an
-  unknown receiver, both before invalid money or title).
+  locks enclose the commit. Check order: ID guards, same account, existence check (sender, then
+  receiver), locks, unit of work, sender lookup, receiver lookup, owner lookups, domain checks
+  (an unknown sender is reported before an unknown receiver, both before invalid money or
+  title).
 - **Why sorted order prevents deadlock.** A deadlock needs a cycle: T1 holds A and waits for B
   while T2 holds B and waits for A. When every transfer takes the smaller `UUID` first, a task
   waiting for the larger lock already holds the smaller one, so nobody can hold the larger lock
@@ -484,6 +508,40 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
 - **Money in responses** is `MoneyOut`, `{"amount": "100.50", "currency": "USD"}`, always with
   two decimals (`"100"` is sent as `"100.00"`).
 - `GET /clients` returns a bare JSON array in creation order, without pagination.
+
+### Details (implemented in `api/`, CR 10)
+
+- **Money routes** (`POST /accounts/{id}/deposits`, `/withdrawals`, `POST /transfers`) take
+  `{"amount": "10.00", "currency": "USD"}` (`MoneyIn`; a transfer's `TransferCreate` adds
+  `from_account_id`, `to_account_id` and an optional `title`) and answer `201` with a
+  `TransactionOut`: the entry the request wrote on the account acted on. For a transfer that is
+  the sender's `TRANSFER_OUT`, whose `transfer_id` is also on the receiver's `TRANSFER_IN`.
+  There is no `Location` header (no `GET /transactions/{id}`). Until CR 11, every operation is
+  performed by `SYSTEM_USER_ID`.
+- **`TransactionOut`** has `id`, `account_id`, `type`, `amount`, `balance_after`, `timestamp`
+  (UTC, written with a trailing `Z`), `transfer_id` and `title` (both always present, `null`
+  when unset). Left out on purpose: `client_name` (personal data, CR 15), `client_id` (on the
+  account) and `performed_by` (admin user IDs from CR 11). Adding a field later is safe;
+  removing one breaks clients.
+- **Statement query:** `GET /accounts/{id}/statement?from=&to=` reads the `StatementQuery`
+  model (`Annotated[StatementQuery, Query()]`). Both bounds are optional, timezone-aware ISO
+  8601 datetimes (`UtcBound`: `AwareDatetime`, then converted to UTC), half-open `[from, to)`.
+  `from` after `to` is rejected by a model validator, and unknown parameters by
+  `extra="forbid"`; the Python field names `start` / `end` are unknown parameters too, so each
+  parameter has exactly one spelling. `from == to` is an empty period.
+- **Statement response** (`StatementOut`): `account`, `start`, `end` (UTC or `null`),
+  `opening_balance`, `transactions` (oldest first), `total_in`, `total_out`, `closing_balance`.
+  The period fields are `start` / `end`, like the domain: `from` is a Python keyword, so a
+  response field of that name would need an alias.
+- **Balances report** (`GET /admin/balances`, open until CR 11): `{"clients": [{"client":
+  ClientOut, "accounts": [AccountOut, ...]}, ...], "totals": {"USD": MoneyOut, ...}}`. Clients
+  in creation order, accounts in opening order, totals keyed by currency in `Currency` order;
+  an empty bank gives `{"clients": [], "totals": {}}`.
+- **HTTP check order:** FastAPI validates first (`validation_error`), then the route's
+  `Money.parse`, then `Bank`'s own order. So `"10.001"` sent to an unknown account is
+  `422 invalid_amount`, while `"-5.00"` (which parses) sent to an unknown account is
+  `404 account_not_found`. A transfer to the same unknown account twice is
+  `422 same_account_transfer`.
 
 ### Errors
 

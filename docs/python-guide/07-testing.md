@@ -402,7 +402,7 @@ to await.
 and make sure the race can happen: inject a yield point (`YieldingUnitOfWork` in
 [`tests/test_bank.py`](../../tests/test_bank.py)) and check that the test fails without the
 lock (see [page 8, section 9](08-async.md#9-testing-async-code)).
-**DO** make a fixture `async def` when its setup awaits: `opened_account` in `tests/test_bank.py`
+**DO** make a fixture `async def` when its setup awaits: `opened_account` in `tests/conftest.py`
 opens an account through `bank`. Annotate it with what it returns (`-> Account`), not a coroutine
 type.
 **DON'T** add `@pytest.mark.asyncio` (auto mode makes it redundant) or manage event loops yourself.
@@ -424,8 +424,10 @@ tests/
     ├── test_api_main.py          # lifespan, route table, OpenAPI document
     ├── test_api_dependencies.py  # get_bank with the real lifespan
     ├── test_api_errors.py        # error mapping, problem responses, documented codes
-    ├── test_api_clients.py       # /clients endpoints  (src/banking/api/routes/clients.py)
-    └── test_api_accounts.py      # /accounts endpoints (src/banking/api/routes/accounts.py)
+    ├── test_api_clients.py       # /clients endpoints   (src/banking/api/routes/clients.py)
+    ├── test_api_accounts.py      # /accounts endpoints  (src/banking/api/routes/accounts.py)
+    ├── test_api_transfers.py     # /transfers endpoint  (src/banking/api/routes/transfers.py)
+    └── test_api_admin.py         # /admin endpoints     (src/banking/api/routes/admin.py)
 ```
 
 The `test_api_` prefix keeps every test file name unique (section 1): `routes/clients.py` would

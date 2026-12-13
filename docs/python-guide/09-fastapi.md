@@ -132,6 +132,66 @@ Pydantic *searches* for a pattern, and it says `[0-9]`, not `\d`, because Pydant
 engine treats `\d` as any Unicode digit (and `Decimal("١٠")` is 10). Whether the amount has too
 many decimals or is negative is for `Money` to decide, which keeps one rule in one place.
 
+### Query parameters as a model
+
+The statement endpoint, `GET /accounts/{account_id}/statement?from=&to=`, takes its period from
+the query string. Its two parameters share a rule (`from` must not be after `to`), so they are
+one Pydantic model, `StatementQuery` in
+[`schemas/statements.py`](../../src/banking/api/schemas/statements.py), not two loose
+parameters:
+
+```python
+def _to_utc(moment: datetime) -> datetime:
+    try:
+        return moment.astimezone(UTC)
+    except OverflowError:
+        raise ValueError("must be a moment between the years 1 and 9999 in UTC") from None
+
+
+type UtcBound = Annotated[AwareDatetime, AfterValidator(_to_utc)]
+
+
+class StatementQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")        # ?form=... is a 422, not "no bound"
+
+    start: UtcBound | None = Field(default=None, alias="from", description="Included. ...")
+    end: UtcBound | None = Field(default=None, alias="to", description="Excluded. ...")
+
+    @model_validator(mode="after")
+    def check_period_order(self) -> Self:
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError("from must not be after to")
+        return self
+
+
+# routes/accounts.py
+async def get_statement(
+    account_id: UUID, period: Annotated[StatementQuery, Query()], bank: BankDep
+) -> StatementOut: ...
+```
+
+- **`Annotated[StatementQuery, Query()]`** tells FastAPI to fill the model from the query string
+  instead of the body. The parameters appear in `/docs` one by one, as `from` and `to`.
+- **`alias="from"`:** `from` is a Python keyword, so no field can have that name. The field is
+  `start`, and the alias is the parameter name. That costs nothing on a request model, because
+  FastAPI builds it and our code only reads `period.start`. The *response* (`StatementOut`) says
+  `start` / `end` instead: the alias would also be the `__init__` argument name, and `cls(from=...)`
+  is a syntax error.
+- **`AwareDatetime` plus an `AfterValidator`:** `AwareDatetime` rejects a datetime without a time
+  zone (and a bare date such as `2026-01-01`, which Pydantic reads as naive midnight). The
+  `AfterValidator` runs only after that check passed, and converts the bound to UTC. Some
+  valid, timezone-aware values have no UTC equivalent (`0001-01-01T00:00:00+01:00` would be in
+  year 0), and `astimezone` then raises `OverflowError`. **Pydantic turns only `ValueError` and
+  `AssertionError` raised in a validator into a validation error**; anything else escapes as a
+  bug, a 500. So `_to_utc` re-raises the overflow as `ValueError`, and the caller gets a 422.
+- **`@model_validator(mode="after")`** checks a rule across two fields, once both are parsed. It
+  is the counterpart of a class-level Bean Validation constraint in Java. Its `ValueError`
+  becomes a `validation_error` too, so the route needs no check (and raises no `HTTPException`).
+  The method name is public: Pydantic treats underscore names on a model as private attributes.
+- **`extra="forbid"` works for query strings too.** Without it, a typo such as `?form=` would be
+  ignored and the full history returned with `200`. It also rejects `?start=`, so the API has
+  exactly one spelling per parameter.
+
 **DO** declare the response type in the return annotation (or `response_model=`), always.
 **DO** set explicit status codes for non-200 success (`201` on create, `204` on delete).
 **DO** use `async def` routes here, because the service is async. (A plain `def` route runs in

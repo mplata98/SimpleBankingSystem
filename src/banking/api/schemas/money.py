@@ -2,7 +2,7 @@
 
 from typing import Annotated, Self
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from banking.money import Currency, Money
 
@@ -21,6 +21,15 @@ type AmountIn = Annotated[
     ),
 ]
 """A request amount: decimal text, parsed into Money by the route with Money.parse."""
+
+
+class MoneyIn(BaseModel):
+    """Request body of a deposit or withdrawal: an amount as text, and its currency."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    amount: AmountIn  # required here; AccountOpen's initial_balance has a default
+    currency: Currency
 
 
 class MoneyOut(BaseModel):

@@ -1,0 +1,44 @@
+"""Routes under /transfers: move money between two accounts."""
+
+from fastapi import APIRouter, status
+
+from banking.api.dependencies import BankDep
+from banking.api.errors import problem_responses
+from banking.api.schemas.problems import ErrorCode
+from banking.api.schemas.transactions import TransactionOut
+from banking.api.schemas.transfers import TransferCreate
+from banking.money import Money
+from banking.transaction import SYSTEM_USER_ID
+
+router = APIRouter(prefix="/transfers", tags=["transfers"])
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    responses=problem_responses(
+        ErrorCode.SAME_ACCOUNT_TRANSFER,
+        ErrorCode.ACCOUNT_NOT_FOUND,
+        ErrorCode.INVALID_TRANSFER_TITLE,
+        ErrorCode.ACCOUNT_CLOSED,
+        ErrorCode.CURRENCY_MISMATCH,
+        ErrorCode.INVALID_AMOUNT,
+        ErrorCode.INSUFFICIENT_FUNDS,
+        ErrorCode.VALIDATION_ERROR,
+    ),
+)
+async def create_transfer(body: TransferCreate, bank: BankDep) -> TransactionOut:
+    """Move money between two accounts in one currency; returns the sender's TRANSFER_OUT.
+
+    Its transfer_id is also on the receiver's TRANSFER_IN. That entry is not returned: it shows
+    the receiver's balance, which is not the sender's business.
+    """
+    money = Money.parse(body.amount, body.currency)
+    outgoing = await bank.transfer(
+        body.from_account_id,
+        body.to_account_id,
+        money,
+        performed_by=SYSTEM_USER_ID,  # until CR 11 adds logged-in users
+        title=body.title,
+    )
+    return TransactionOut.from_domain(outgoing)

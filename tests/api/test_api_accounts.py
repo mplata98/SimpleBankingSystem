@@ -1,10 +1,14 @@
-"""Tests for GET /accounts/{account_id} (routes/accounts.py)."""
+"""Tests for the /accounts routes: get, deposit, withdraw, statement (routes/accounts.py)."""
 
 import httpx
+import pytest
 
+from banking.account import Account
 from banking.bank import Bank
 from banking.money import Currency
-from helpers import UNKNOWN_ID, assert_problem, usd
+from banking.transaction import SYSTEM_USER_ID
+from banking.unit_of_work import UnitOfWorkFactory
+from helpers import UNKNOWN_ID, assert_problem, close_in_storage, usd
 
 
 async def test_get_account_returns_account_with_balance_as_string(
@@ -39,3 +43,380 @@ async def test_get_account_with_malformed_id_returns_422_validation_error(
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"][0]["loc"] == ["path", "account_id"]
+
+
+# Deposits and withdrawals (CR 10). Most tests start from `opened_account` (conftest): Ann
+# Smith's account with 100.00 USD.
+
+
+async def test_deposit_returns_201_with_the_transaction(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/deposits",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    del body["id"]  # random: only its presence is checked here
+    assert body == {
+        "account_id": str(opened_account.id),
+        "type": "DEPOSIT",
+        "amount": {"amount": "10.00", "currency": "USD"},
+        "balance_after": {"amount": "110.00", "currency": "USD"},
+        "timestamp": "2026-01-15T09:30:00Z",  # FIXED_TIME, from the bank's fixed clock
+        "transfer_id": None,
+        "title": None,
+    }
+
+
+async def test_withdraw_returns_201_with_the_transaction(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/withdrawals",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    del body["id"]
+    assert body == {
+        "account_id": str(opened_account.id),
+        "type": "WITHDRAWAL",
+        "amount": {"amount": "10.00", "currency": "USD"},
+        "balance_after": {"amount": "90.00", "currency": "USD"},
+        "timestamp": "2026-01-15T09:30:00Z",
+        "transfer_id": None,
+        "title": None,
+    }
+
+
+async def test_deposit_pads_amounts_to_two_decimals(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/deposits", json={"amount": "10", "currency": "USD"}
+    )
+
+    assert response.status_code == 201
+    assert response.json()["amount"] == {"amount": "10.00", "currency": "USD"}
+    assert response.json()["balance_after"] == {"amount": "110.00", "currency": "USD"}
+
+
+# Runs a test against both money routes; the rule under test is the same for each.
+MONEY_PATHS = pytest.mark.parametrize("path", ["deposits", "withdrawals"])
+
+
+@pytest.mark.parametrize(("path", "balance"), [("deposits", "110.00"), ("withdrawals", "90.00")])
+async def test_money_operation_changes_the_balance(
+    api: httpx.AsyncClient, opened_account: Account, path: str, balance: str
+) -> None:
+    await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    response = await api.get(f"/api/v1/accounts/{opened_account.id}")
+
+    assert response.json()["balance"] == {"amount": balance, "currency": "USD"}
+
+
+@MONEY_PATHS
+async def test_money_operation_is_performed_by_the_system_user(
+    api: httpx.AsyncClient, new_uow: UnitOfWorkFactory, opened_account: Account, path: str
+) -> None:
+    await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    # performed_by is not in the response (Q5), so read the ledger.
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert ledger[-1].performed_by == SYSTEM_USER_ID  # until CR 11 adds logged-in users
+
+
+@MONEY_PATHS
+async def test_money_operation_on_unknown_account_returns_404_account_not_found(
+    api: httpx.AsyncClient, path: str
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{UNKNOWN_ID}/{path}", json={"amount": "10.00", "currency": "USD"}
+    )
+
+    assert_problem(response, status=404, code="account_not_found")
+    assert response.json()["detail"] == f"Account {UNKNOWN_ID} not found"
+
+
+@MONEY_PATHS
+async def test_money_operation_on_closed_account_returns_409_account_closed(
+    api: httpx.AsyncClient, new_uow: UnitOfWorkFactory, opened_account: Account, path: str
+) -> None:
+    await close_in_storage(new_uow, opened_account.id)
+
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    assert_problem(response, status=409, code="account_closed")
+
+
+@MONEY_PATHS
+async def test_money_operation_in_another_currency_returns_422_currency_mismatch(
+    api: httpx.AsyncClient, opened_account: Account, path: str
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": "10.00", "currency": "EUR"},
+    )
+
+    assert_problem(response, status=422, code="currency_mismatch")
+
+
+@MONEY_PATHS
+@pytest.mark.parametrize(
+    ("amount", "detail"),
+    [
+        ("0.00", "Invalid amount 0.00 USD: must be positive"),
+        ("-5.00", "Invalid amount -5.00 USD: must be positive"),
+        ("10.001", "Invalid amount 10.001: more than 2 decimal places"),
+        (
+            "1000000000000000.00",
+            "Invalid amount 1000000000000000.00: exceeds the maximum of 999999999999999.99",
+        ),
+    ],
+    ids=["zero", "negative", "three-decimals", "above-maximum"],
+)
+async def test_money_operation_with_invalid_amount_returns_422_invalid_amount(
+    api: httpx.AsyncClient, opened_account: Account, path: str, amount: str, detail: str
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}", json={"amount": amount, "currency": "USD"}
+    )
+
+    assert_problem(response, status=422, code="invalid_amount")
+    assert response.json()["detail"] == detail  # the domain's message, unchanged
+
+
+async def test_deposit_above_maximum_balance_returns_422_invalid_amount(
+    api: httpx.AsyncClient, bank: Bank
+) -> None:
+    client = await bank.create_client("Ann Smith")
+    account = await bank.open_account(client.id, Currency.USD, usd("999999999999999.99"))
+
+    response = await api.post(
+        f"/api/v1/accounts/{account.id}/deposits", json={"amount": "0.01", "currency": "USD"}
+    )
+
+    assert_problem(response, status=422, code="invalid_amount")
+
+
+async def test_withdraw_more_than_balance_returns_409_insufficient_funds(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/withdrawals",
+        json={"amount": "100.01", "currency": "USD"},
+    )
+
+    assert_problem(response, status=409, code="insufficient_funds")
+
+
+@MONEY_PATHS
+@pytest.mark.parametrize(
+    "amount",
+    [10.5, "abc", "1e5", "\u0661\u0660"],
+    ids=["json-number", "text", "exponent", "arabic-indic"],
+)
+async def test_money_operation_with_malformed_amount_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, path: str, amount: object
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}", json={"amount": amount, "currency": "USD"}
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"][0]["loc"] == ["body", "amount"]
+
+
+@MONEY_PATHS
+async def test_money_operation_with_unknown_field_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, path: str
+) -> None:
+    response = await api.post(
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": "10.00", "currency": "USD", "amonut": "5.00"},
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"][0]["loc"] == ["body", "amonut"]
+
+
+# Statements (CR 10). FIXED_TIME is 2026-01-15T09:30:00Z: every entry the fixed clock stamps.
+
+
+async def test_statement_returns_the_full_history_with_totals(
+    api: httpx.AsyncClient, bank: Bank, opened_account: Account
+) -> None:
+    await bank.deposit(opened_account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
+    await bank.withdraw(opened_account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
+
+    response = await api.get(f"/api/v1/accounts/{opened_account.id}/statement")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account"] == {
+        "id": str(opened_account.id),
+        "client_id": str(opened_account.client_id),
+        "currency": "USD",
+        "status": "OPEN",
+        "balance": {"amount": "120.00", "currency": "USD"},
+    }
+    assert body["start"] is None
+    assert body["end"] is None
+    assert body["opening_balance"] == {"amount": "0.00", "currency": "USD"}
+    # Oldest first: the opening deposit, then the deposit and the withdrawal.
+    assert [(t["type"], t["amount"]["amount"]) for t in body["transactions"]] == [
+        ("DEPOSIT", "100.00"),
+        ("DEPOSIT", "50.00"),
+        ("WITHDRAWAL", "30.00"),
+    ]
+    assert body["total_in"] == {"amount": "150.00", "currency": "USD"}
+    assert body["total_out"] == {"amount": "30.00", "currency": "USD"}
+    assert body["closing_balance"] == {"amount": "120.00", "currency": "USD"}
+
+
+async def test_statement_after_the_last_transaction_has_only_an_opening_balance(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement",
+        params={"from": "2026-01-15T09:31:00Z"},  # one minute after FIXED_TIME
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["transactions"] == []
+    assert body["opening_balance"] == {"amount": "100.00", "currency": "USD"}
+    assert body["closing_balance"] == body["opening_balance"]
+
+
+async def test_statement_accepts_bounds_in_any_time_zone(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    # FIXED_TIME in UTC+1. params= encodes the "+"; typed raw into a URL it would be a space.
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement",
+        params={"from": "2026-01-15T10:30:00+01:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start"] == "2026-01-15T09:30:00Z"  # converted to UTC
+    assert len(body["transactions"]) == 1  # the opening deposit at FIXED_TIME: start is included
+
+
+async def test_statement_with_equal_bounds_is_empty(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement",
+        params={"from": "2026-01-15T09:30:00Z", "to": "2026-01-15T09:30:00Z"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["transactions"] == []
+
+
+async def test_statement_of_unknown_account_returns_404_account_not_found(
+    api: httpx.AsyncClient,
+) -> None:
+    response = await api.get(f"/api/v1/accounts/{UNKNOWN_ID}/statement")
+
+    assert_problem(response, status=404, code="account_not_found")
+
+
+# The bound tests use a real account: with an unknown one, Bank would report the account first,
+# and the tests could no longer tell whether the schema rejected the bound.
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("from", "2026-01-01T00:00:00"), ("to", "2026-01-01T00:00:00"), ("from", "2026-01-01")],
+    ids=["naive-from", "naive-to", "date-only"],
+)
+async def test_statement_with_naive_bound_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, name: str, value: str
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement", params={name: value}
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    error = response.json()["errors"][0]
+    assert error["loc"] == ["query", name]
+    assert error["type"] == "timezone_aware"
+
+
+@pytest.mark.parametrize("value", ["yesterday", ""], ids=["text", "empty"])
+async def test_statement_with_malformed_bound_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, value: str
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement", params={"from": value}
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"][0]["loc"] == ["query", "from"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("from", "0001-01-01T00:00:00+01:00"), ("to", "9999-12-31T23:59:59-01:00")],
+    ids=["before-year-1", "after-year-9999"],
+)
+async def test_statement_with_bound_outside_the_utc_range_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, name: str, value: str
+) -> None:
+    # Valid and timezone-aware, but with no UTC equivalent between the years 1 and 9999.
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement", params={name: value}
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    error = response.json()["errors"][0]
+    assert error["loc"] == ["query", name]
+    assert error["type"] == "value_error"
+
+
+async def test_statement_with_from_after_to_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement",
+        params={"from": "2026-02-01T00:00:00Z", "to": "2026-01-01T00:00:00Z"},
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    error = response.json()["errors"][0]
+    assert error["type"] == "value_error"
+    assert "from must not be after to" in error["msg"]  # Pydantic adds a "Value error, " prefix
+
+
+# ?start= is rejected too: the parameter names are from / to, never the Python field names.
+@pytest.mark.parametrize("name", ["form", "start"])
+async def test_statement_with_unknown_query_parameter_returns_422_validation_error(
+    api: httpx.AsyncClient, opened_account: Account, name: str
+) -> None:
+    response = await api.get(
+        f"/api/v1/accounts/{opened_account.id}/statement",
+        params={name: "2026-01-01T00:00:00Z"},
+    )
+
+    assert_problem(response, status=422, code="validation_error")
+    error = response.json()["errors"][0]
+    assert error["loc"] == ["query", name]
+    assert error["type"] == "extra_forbidden"

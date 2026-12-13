@@ -15,7 +15,7 @@ from banking.api.errors import (
     register_exception_handlers,
     use_problem_media_type,
 )
-from banking.api.routes import accounts, clients
+from banking.api.routes import accounts, admin, clients, transfers
 from banking.api.schemas.problems import ErrorCode
 from banking.bank import Bank
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
@@ -44,6 +44,8 @@ def create_app() -> FastAPI:
     )
     app.include_router(clients.router, prefix=API_PREFIX)
     app.include_router(accounts.router, prefix=API_PREFIX)
+    app.include_router(transfers.router, prefix=API_PREFIX)
+    app.include_router(admin.router, prefix=API_PREFIX)
     register_exception_handlers(app)
     # FastAPI caches the generated document in app.openapi_schema, so fixing it once here
     # changes what /openapi.json and /docs serve.

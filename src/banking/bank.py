@@ -45,7 +45,8 @@ class Bank:
     Deposits, withdrawals and transfers on one account run one at a time (each account has an
     asyncio.Lock; a transfer holds both accounts' locks, taken in sorted ID order); operations
     on different accounts run concurrently. The locks live in this object, so use one Bank per
-    storage, in one event loop.
+    storage, in one event loop. An account is looked up before its lock is taken, so an unknown
+    ID never creates a lock.
     """
 
     def __init__(self, *, new_uow: UnitOfWorkFactory, clock: Clock = utc_now) -> None:
@@ -238,6 +239,8 @@ class Bank:
             # Before the locks: asyncio.Lock is not reentrant, so taking this account's lock
             # twice would wait forever.
             raise SameAccountTransferError(from_account_id)
+        # The sender first, so an unknown sender is still reported before an unknown receiver.
+        await self._require_accounts_exist(from_account_id, to_account_id)
         # Every transfer takes the two locks in the same global order (the smaller UUID first),
         # so A->B and B->A can never each hold one lock and wait for the other: no deadlock.
         first, second = sorted((from_account_id, to_account_id))
@@ -280,6 +283,7 @@ class Bank:
         """Run one balance operation as a locked read-check-write in one unit of work."""
         _require_uuid(account_id, "account_id")
         _require_uuid(performed_by, "performed_by")
+        await self._require_accounts_exist(account_id)
         # The lock encloses the whole unit of work, including its commit: context managers are
         # entered left to right and exited right to left, so the unit of work commits first and
         # only then is the lock released. Released any earlier, the next waiter could read the
@@ -356,6 +360,20 @@ class Bank:
                 for client in clients
             ]
         return BalancesReport(clients=tuple(entries))
+
+    async def _require_accounts_exist(self, *account_ids: UUID) -> None:
+        """Raise AccountNotFoundError for the first unknown ID. Call before taking any lock.
+
+        Locks are created on first use and never removed, so locking an ID that doesn't exist
+        would leave an entry behind for good, and HTTP callers can send any UUID. Accounts are
+        never deleted, so an account found here still exists once its lock is held.
+        """
+        # Its own short unit of work, not one held across the lock wait: with a database at
+        # snapshot isolation, the snapshot starts at the first read, so reads made after waiting
+        # for the lock would be stale (a lost update). The locked section opens a fresh unit.
+        async with self._new_uow() as uow:  # read-only: nothing staged, the commit is a no-op
+            for account_id in account_ids:
+                await uow.accounts.get(account_id)
 
     def _lock_for(self, account_id: UUID) -> asyncio.Lock:
         """Return the account's lock, creating it on first use.

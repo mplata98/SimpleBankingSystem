@@ -62,6 +62,24 @@ def bank(new_uow: UnitOfWorkFactory) -> Bank:
     return Bank(new_uow=new_uow, clock=fixed_clock)
 
 
+# Stored accounts: the `opened_` prefix means "opened through ``bank``", unlike the unstored
+# `account` above (and `other_account` in test_account.py and test_statement.py).
+
+
+@pytest.fixture
+async def opened_account(bank: Bank) -> Account:
+    """Ann Smith's USD account, opened through ``bank`` with 100.00 USD."""
+    client = await bank.create_client("Ann Smith")
+    return await bank.open_account(client.id, Currency.USD, usd("100.00"))
+
+
+@pytest.fixture
+async def opened_other_account(bank: Bank) -> Account:
+    """Ben Jones's USD account, opened through ``bank`` with 100.00 USD."""
+    client = await bank.create_client("Ben Jones")
+    return await bank.open_account(client.id, Currency.USD, usd("100.00"))
+
+
 @pytest.fixture
 def app(bank: Bank) -> FastAPI:
     """A fresh app whose routes use the test's ``bank`` (fixed clock, empty storage)."""

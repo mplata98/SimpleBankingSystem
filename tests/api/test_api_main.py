@@ -17,7 +17,7 @@ async def test_lifespan_creates_a_bank(app: FastAPI) -> None:
         assert isinstance(app.state.bank, Bank)
 
 
-def test_api_routes_are_exactly_the_cr_09_endpoints(app: FastAPI) -> None:
+def test_api_routes_are_exactly_the_documented_endpoints(app: FastAPI) -> None:
     # Read from the OpenAPI document: FastAPI 0.168 keeps included routers in private objects,
     # so app.routes has no public list of them. /docs and /openapi.json are not in "paths".
     paths = app.openapi()["paths"]
@@ -31,6 +31,11 @@ def test_api_routes_are_exactly_the_cr_09_endpoints(app: FastAPI) -> None:
         ("PATCH", "/api/v1/clients/{client_id}"),
         ("POST", "/api/v1/clients/{client_id}/accounts"),
         ("GET", "/api/v1/accounts/{account_id}"),
+        ("POST", "/api/v1/accounts/{account_id}/deposits"),
+        ("POST", "/api/v1/accounts/{account_id}/withdrawals"),
+        ("GET", "/api/v1/accounts/{account_id}/statement"),
+        ("POST", "/api/v1/transfers"),
+        ("GET", "/api/v1/admin/balances"),
     }
 
 

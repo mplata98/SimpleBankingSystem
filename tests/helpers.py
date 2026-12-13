@@ -11,8 +11,10 @@ from uuid import UUID
 
 import httpx
 
+from banking.account import AccountStatus
 from banking.api.errors import PROBLEM_JSON, PROBLEM_TYPE_PREFIX
 from banking.money import Currency, Money
+from banking.unit_of_work import UnitOfWorkFactory
 
 FIXED_TIME: Final = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
 """The time every ``fixed_clock`` call returns."""
@@ -42,3 +44,11 @@ def assert_problem(response: httpx.Response, *, status: int, code: str) -> None:
     assert body["type"] == f"{PROBLEM_TYPE_PREFIX}{code}"
     assert body["title"]
     assert body["detail"]
+
+
+async def close_in_storage(new_uow: UnitOfWorkFactory, account_id: UUID) -> None:
+    """Close the stored account directly: status is a plain attribute until CR 14 adds close()."""
+    async with new_uow() as uow:
+        stored = await uow.accounts.get(account_id)
+        stored.status = AccountStatus.CLOSED
+        await uow.accounts.update(stored)
