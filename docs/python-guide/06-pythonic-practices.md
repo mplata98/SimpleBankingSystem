@@ -394,13 +394,13 @@ original traceback.
 ```python
 # DON'T
 try:
-    account.withdraw(money, client=client, performed_by=SYSTEM_USER_ID)
+    account.withdraw(money, client=client, performed_by=user.id)
 except Exception:          # hides bugs such as typos (AttributeError)
     pass
 
 # DO: catch only what you can handle, as narrowly as possible
 try:
-    account.withdraw(money, client=client, performed_by=SYSTEM_USER_ID)
+    account.withdraw(money, client=client, performed_by=user.id)
 except InsufficientFundsError as err:
     print(f"Declined: {err}")
 ```
@@ -450,6 +450,22 @@ def find(ids: list[int]) -> dict[int, str] | None: ...
 `Sequence[...]` (from `collections.abc`), return `list[Transaction]`.
 **DO** use the 3.12 `type` statement for aliases: `type ClientId = int`
 ([PEP 695](https://peps.python.org/pep-0695/)).
+**DO** use `typing.NewType` when a value must not be mixed up with others of the same base type.
+A `type` alias is only another name: `type PasswordHash = str` accepts *any* `str`, including a
+plain password. A `NewType` is a distinct type to mypy and costs nothing at runtime
+([`user.py`](../../src/banking/user.py), CR 11):
+
+```python
+PasswordHash = NewType("PasswordHash", str)
+
+def hash_password(password: str) -> PasswordHash:      # the one place that makes one
+    return PasswordHash(_HASHER.hash(password))        # at runtime just the str
+
+bank.create_client("Ann", username="ann", password_hash=body.password)   # mypy: error
+```
+
+In Java you'd write a small wrapper class for this; here `PasswordHash("x")` *is* the string
+`"x"`, so there is no wrapping or unwrapping anywhere.
 **DO** use `Enum` for fixed sets of choices instead of strings or int constants.
 **DO** use `Final` for constants and `@override` (from `typing`, 3.12+,
 [PEP 698](https://peps.python.org/pep-0698/)) when overriding methods, like Java's `@Override`.

@@ -1,15 +1,21 @@
 """Routes under /admin: reports across all clients.
 
-Open to anyone until CR 11, which adds the admin role here, for the whole router at once
-(APIRouter(dependencies=[...])).
+For admins only, for the whole router at once (APIRouter(dependencies=[...])).
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-from banking.api.dependencies import BankDep
+from banking.api.dependencies import BankDep, require_admin
+from banking.api.errors import problem_responses
+from banking.api.schemas.problems import ErrorCode
 from banking.api.schemas.reports import BalancesReportOut
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+    responses=problem_responses(ErrorCode.NOT_AUTHENTICATED, ErrorCode.FORBIDDEN),
+)
 
 
 @router.get("/balances")  # no parameters, so no validation_error (like GET /clients)

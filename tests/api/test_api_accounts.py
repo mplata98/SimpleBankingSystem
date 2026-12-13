@@ -1,21 +1,33 @@
 """Tests for the /accounts routes: get, deposit, withdraw, statement (routes/accounts.py)."""
 
+import json
+from typing import Any
+
 import httpx
 import pytest
 
 from banking.account import Account
 from banking.bank import Bank
 from banking.money import Currency
-from banking.transaction import SYSTEM_USER_ID
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import UNKNOWN_ID, assert_problem, close_in_storage, usd
+from banking.user import User
+from helpers import (
+    TEST_USER_ID,
+    UNKNOWN_ID,
+    add_client,
+    assert_problem,
+    close_in_storage,
+    usd,
+)
 
 
 async def test_get_account_returns_account_with_balance_as_string(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("100.50"))
+    client = await add_client(bank, "Ann Smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.50"), performed_by=TEST_USER_ID
+    )
 
     response = await api.get(f"/api/v1/accounts/{account.id}")
 
@@ -124,18 +136,91 @@ async def test_money_operation_changes_the_balance(
 
 
 @MONEY_PATHS
-async def test_money_operation_is_performed_by_the_system_user(
-    api: httpx.AsyncClient, new_uow: UnitOfWorkFactory, opened_account: Account, path: str
+async def test_money_operation_records_the_logged_in_user(
+    customer_api: httpx.AsyncClient,
+    bank: Bank,
+    admin: User,
+    customer: User,
+    opened_account: Account,
+    path: str,
 ) -> None:
-    await api.post(
+    await customer_api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "USD"},
     )
 
-    # performed_by is not in the response (Q5), so read the ledger.
-    async with new_uow() as uow:
-        ledger = await uow.transactions.list_by_account(opened_account.id)
-    assert ledger[-1].performed_by == SYSTEM_USER_ID  # until CR 11 adds logged-in users
+    # performed_by is not in the response, so read the ledger (as an admin may).
+    statement = await bank.statement(opened_account.id, actor=admin)
+    assert statement.transactions[-1].performed_by == customer.id  # the user from the token
+
+
+# Ownership (CR 11): a customer may use only their own accounts. `customer_api` is Ann Smith,
+# the owner of `opened_account`; `opened_other_account` is Ben Jones's.
+
+
+async def request(
+    api: httpx.AsyncClient, method: str, path: str, body: dict[str, str] | None
+) -> httpx.Response:
+    """Send one request; ``body`` None means no JSON body."""
+    return await api.request(method, path, json=body)
+
+
+ACCOUNT_REQUESTS = pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "", None),
+        ("POST", "/deposits", {"amount": "10.00", "currency": "USD"}),
+        ("POST", "/withdrawals", {"amount": "10.00", "currency": "USD"}),
+        ("GET", "/statement", None),
+    ],
+    ids=["get-account", "deposit", "withdraw", "statement"],
+)
+
+
+@ACCOUNT_REQUESTS
+async def test_customer_request_for_foreign_account_returns_the_same_404_as_an_unknown_account(
+    customer_api: httpx.AsyncClient,
+    opened_other_account: Account,
+    method: str,
+    path: str,
+    body: dict[str, str] | None,
+) -> None:
+    foreign_id = str(opened_other_account.id)
+
+    foreign = await request(customer_api, method, f"/api/v1/accounts/{foreign_id}{path}", body)
+    unknown = await request(customer_api, method, f"/api/v1/accounts/{UNKNOWN_ID}{path}", body)
+
+    assert_problem(foreign, status=404, code="account_not_found")
+    # The whole body, with only the ID swapped: nothing tells "not yours" from "not found".
+    expected: dict[str, Any] = json.loads(unknown.text.replace(str(UNKNOWN_ID), foreign_id))
+    assert foreign.json() == expected
+
+
+@ACCOUNT_REQUESTS
+async def test_customer_request_for_own_account_succeeds(
+    customer_api: httpx.AsyncClient,
+    opened_account: Account,
+    method: str,
+    path: str,
+    body: dict[str, str] | None,
+) -> None:
+    response = await request(
+        customer_api, method, f"/api/v1/accounts/{opened_account.id}{path}", body
+    )
+
+    assert response.status_code in {200, 201}
+
+
+async def test_customer_request_for_foreign_account_changes_nothing(
+    customer_api: httpx.AsyncClient, api: httpx.AsyncClient, opened_other_account: Account
+) -> None:
+    await customer_api.post(
+        f"/api/v1/accounts/{opened_other_account.id}/withdrawals",
+        json={"amount": "10.00", "currency": "USD"},
+    )
+
+    response = await api.get(f"/api/v1/accounts/{opened_other_account.id}")  # as the admin
+    assert response.json()["balance"] == {"amount": "100.00", "currency": "USD"}
 
 
 @MONEY_PATHS
@@ -204,8 +289,10 @@ async def test_money_operation_with_invalid_amount_returns_422_invalid_amount(
 async def test_deposit_above_maximum_balance_returns_422_invalid_amount(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("999999999999999.99"))
+    client = await add_client(bank, "Ann Smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("999999999999999.99"), performed_by=TEST_USER_ID
+    )
 
     response = await api.post(
         f"/api/v1/accounts/{account.id}/deposits", json={"amount": "0.01", "currency": "USD"}
@@ -259,10 +346,10 @@ async def test_money_operation_with_unknown_field_returns_422_validation_error(
 
 
 async def test_statement_returns_the_full_history_with_totals(
-    api: httpx.AsyncClient, bank: Bank, opened_account: Account
+    api: httpx.AsyncClient, bank: Bank, admin: User, opened_account: Account
 ) -> None:
-    await bank.deposit(opened_account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
-    await bank.withdraw(opened_account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
+    await bank.deposit(opened_account.id, usd("50.00"), actor=admin)
+    await bank.withdraw(opened_account.id, usd("30.00"), actor=admin)
 
     response = await api.get(f"/api/v1/accounts/{opened_account.id}/statement")
 

@@ -1,6 +1,7 @@
 # Git hooks managed by the pre-commit framework (https://pre-commit.com).
 # Install once per clone:  pre-commit install
-# Run on all files:        pre-commit run --all-files
+# Run by hand:             pre-commit run --all-files  (gitleaks still scans only the staged
+#                          changes; to scan the working tree see docs/project/development.md)
 repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1

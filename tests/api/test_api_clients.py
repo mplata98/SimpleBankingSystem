@@ -1,14 +1,24 @@
 """Tests for the client endpoints and POST /clients/{id}/accounts (routes/clients.py)."""
 
+from uuid import UUID
+
 import httpx
 import pytest
+from pydantic import SecretStr
 
+from banking.api.schemas.clients import ClientCreate
 from banking.bank import Bank
-from helpers import UNKNOWN_ID, assert_problem
+from banking.user import Role, User
+from helpers import TEST_PASSWORD, UNKNOWN_ID, add_client, assert_problem
+
+
+def client_body(name: str = "Ann Smith", username: str = "ann.smith") -> dict[str, str]:
+    """A valid POST /clients body: the client's name and its login."""
+    return {"name": name, "username": username, "password": TEST_PASSWORD}
 
 
 async def test_create_client_returns_201_with_the_client(api: httpx.AsyncClient) -> None:
-    response = await api.post("/api/v1/clients", json={"name": "  Ann Smith "})
+    response = await api.post("/api/v1/clients", json=client_body(name="  Ann Smith "))
 
     assert response.status_code == 201
     body = response.json()
@@ -17,8 +27,96 @@ async def test_create_client_returns_201_with_the_client(api: httpx.AsyncClient)
     assert set(body) == {"id", "name", "status"}  # the ID is random, so only its presence
 
 
+async def test_create_client_creates_its_customer_login(api: httpx.AsyncClient, bank: Bank) -> None:
+    response = await api.post("/api/v1/clients", json=client_body(username="Ann.Smith"))
+
+    user = await bank.get_user_by_username("ann.smith")
+    assert user.role is Role.CUSTOMER
+    assert str(user.client_id) == response.json()["id"]
+    assert user.password_hash.startswith("$argon2id$")  # hashed, never the password
+
+
+async def test_create_client_creates_a_login_that_works(
+    api: httpx.AsyncClient, anonymous_api: httpx.AsyncClient
+) -> None:
+    await api.post(
+        "/api/v1/clients",
+        json={"name": "Ben Jones", "username": "Ben.Jones", "password": "ben-password-0000"},
+    )
+
+    # The OAuth2 login form, as the new customer would send it.
+    response = await anonymous_api.post(
+        "/api/v1/auth/token", data={"username": "ben.jones", "password": "ben-password-0000"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["token_type"] == "bearer"
+
+
+async def test_create_client_with_taken_username_returns_409_username_taken(
+    api: httpx.AsyncClient, bank: Bank
+) -> None:
+    await add_client(bank, "Ann Smith", username="ann.smith")
+
+    response = await api.post(
+        "/api/v1/clients", json=client_body(name="Ann Jones", username="ANN.SMITH")
+    )
+
+    assert_problem(response, status=409, code="username_taken")
+    assert "ann.smith" not in response.text.lower()  # the username is not repeated
+    assert len(await bank.list_clients()) == 1  # no client without a login
+
+
+async def test_create_client_with_invalid_username_returns_422_invalid_username(
+    api: httpx.AsyncClient, bank: Bank
+) -> None:
+    response = await api.post("/api/v1/clients", json=client_body(username="ann smith"))
+
+    assert_problem(response, status=422, code="invalid_username")
+    assert "ann smith" not in response.text
+    assert await bank.list_clients() == []
+
+
+@pytest.mark.parametrize("missing", ["username", "password"])
+async def test_create_client_without_login_fields_returns_422_validation_error(
+    api: httpx.AsyncClient, missing: str
+) -> None:
+    body = client_body()
+    del body[missing]
+
+    response = await api.post("/api/v1/clients", json=body)
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"] == [
+        {"loc": ["body", missing], "msg": "Field required", "type": "missing"}
+    ]
+
+
+@pytest.mark.parametrize("password", ["x" * 14, "x" * 129], ids=["too-short", "too-long"])
+async def test_create_client_with_short_password_returns_422_without_echoing_it(
+    api: httpx.AsyncClient, bank: Bank, password: str
+) -> None:
+    body = client_body() | {"password": password}
+
+    response = await api.post("/api/v1/clients", json=body)
+
+    assert_problem(response, status=422, code="validation_error")
+    [error] = response.json()["errors"]
+    assert error["loc"] == ["body", "password"]
+    assert "must be 15 to 128 characters" in error["msg"]
+    assert password not in response.text  # FieldError copies only loc, msg and type
+    assert await bank.list_clients() == []
+
+
+def test_client_create_repr_does_not_show_the_password() -> None:
+    body = ClientCreate(name="Ann Smith", username="ann.smith", password=SecretStr(TEST_PASSWORD))
+
+    assert TEST_PASSWORD not in repr(body)
+    assert TEST_PASSWORD not in str(body)
+
+
 async def test_get_client_returns_the_client(api: httpx.AsyncClient, bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.get(f"/api/v1/clients/{client.id}")
 
@@ -36,7 +134,7 @@ async def test_get_unknown_client_returns_404_client_not_found(api: httpx.AsyncC
 async def test_create_client_with_blank_name_returns_422_invalid_client_name(
     api: httpx.AsyncClient,
 ) -> None:
-    response = await api.post("/api/v1/clients", json={"name": "   "})
+    response = await api.post("/api/v1/clients", json=client_body(name="   "))
 
     assert_problem(response, status=422, code="invalid_client_name")
 
@@ -44,7 +142,7 @@ async def test_create_client_with_blank_name_returns_422_invalid_client_name(
 async def test_create_client_with_unknown_field_returns_422_validation_error(
     api: httpx.AsyncClient,
 ) -> None:
-    response = await api.post("/api/v1/clients", json={"name": "Ann Smith", "nmae": "typo"})
+    response = await api.post("/api/v1/clients", json=client_body() | {"nmae": "typo"})
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"][0]["loc"] == ["body", "nmae"]
@@ -69,8 +167,8 @@ async def test_list_clients_without_clients_returns_empty_list(api: httpx.AsyncC
 async def test_list_clients_returns_clients_in_creation_order(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    ann = await bank.create_client("Ann Smith")
-    bob = await bank.create_client("Bob Jones")
+    ann = await add_client(bank, "Ann Smith")
+    bob = await add_client(bank, "Bob Jones")
 
     response = await api.get("/api/v1/clients")
 
@@ -82,7 +180,7 @@ async def test_list_clients_returns_clients_in_creation_order(
 
 
 async def test_rename_client_returns_the_renamed_client(api: httpx.AsyncClient, bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.patch(f"/api/v1/clients/{client.id}", json={"name": "Ann Jones"})
 
@@ -101,7 +199,7 @@ async def test_rename_unknown_client_returns_404_client_not_found(
 async def test_rename_client_with_blank_name_returns_422_and_keeps_the_name(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.patch(f"/api/v1/clients/{client.id}", json={"name": "  "})
 
@@ -113,7 +211,7 @@ async def test_rename_client_with_blank_name_returns_422_and_keeps_the_name(
 async def test_open_account_returns_201_with_balance_as_string(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(
         f"/api/v1/clients/{client.id}/accounts",
@@ -129,10 +227,25 @@ async def test_open_account_returns_201_with_balance_as_string(
     assert set(body) == {"id", "client_id", "currency", "status", "balance"}
 
 
+async def test_open_account_records_the_admin_on_the_opening_deposit(
+    api: httpx.AsyncClient, bank: Bank, admin: User
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    response = await api.post(
+        f"/api/v1/clients/{client.id}/accounts",
+        json={"currency": "USD", "initial_balance": "100.00"},
+    )
+
+    statement = await bank.statement(UUID(response.json()["id"]), actor=admin)
+    [opening] = statement.transactions
+    assert opening.performed_by == admin.id
+
+
 async def test_open_account_without_initial_balance_opens_at_zero(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(f"/api/v1/clients/{client.id}/accounts", json={"currency": "EUR"})
 
@@ -143,7 +256,7 @@ async def test_open_account_without_initial_balance_opens_at_zero(
 async def test_open_account_pads_balance_to_two_decimals(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(
         f"/api/v1/clients/{client.id}/accounts",
@@ -176,7 +289,7 @@ async def test_open_account_for_unknown_client_returns_404_client_not_found(
 async def test_open_account_with_invalid_amount_returns_422_invalid_amount(
     api: httpx.AsyncClient, bank: Bank, amount: str, detail: str
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(
         f"/api/v1/clients/{client.id}/accounts",
@@ -202,7 +315,7 @@ async def test_open_account_with_invalid_amount_returns_422_invalid_amount(
 async def test_open_account_with_malformed_amount_returns_422_validation_error(
     api: httpx.AsyncClient, bank: Bank, amount: object
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(
         f"/api/v1/clients/{client.id}/accounts",
@@ -217,7 +330,7 @@ async def test_open_account_with_malformed_amount_returns_422_validation_error(
 async def test_open_account_with_unknown_currency_returns_422_validation_error(
     api: httpx.AsyncClient, bank: Bank, currency: str
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(f"/api/v1/clients/{client.id}/accounts", json={"currency": currency})
 
@@ -228,7 +341,7 @@ async def test_open_account_with_unknown_currency_returns_422_validation_error(
 async def test_open_account_with_misspelled_field_returns_422_validation_error(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     response = await api.post(
         f"/api/v1/clients/{client.id}/accounts",

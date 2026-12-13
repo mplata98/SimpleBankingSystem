@@ -18,6 +18,7 @@ from banking.api.schemas.problems import ErrorCode
 from banking.exceptions import (
     AccountClosedError,
     AccountNotFoundError,
+    AuthenticationError,
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
@@ -25,10 +26,14 @@ from banking.exceptions import (
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
+    InvalidUsernameError,
+    PermissionDeniedError,
     SameAccountTransferError,
+    UsernameTakenError,
+    UserNotFoundError,
 )
 from banking.money import Currency
-from helpers import assert_problem, usd
+from helpers import TEST_PASSWORD, assert_problem, usd
 
 SOME_ID: Final = UUID("00000000-0000-4000-8000-000000000001")
 API_ERRORS_PAGE: Final = Path(__file__).parents[2] / "docs" / "project" / "api-errors.md"
@@ -50,6 +55,11 @@ API_ERRORS_PAGE: Final = Path(__file__).parents[2] / "docs" / "project" / "api-e
         (InvalidClientNameError("must not be empty"), 422, "invalid_client_name"),
         (InvalidTransferTitleError("must not be empty"), 422, "invalid_transfer_title"),
         (SameAccountTransferError(SOME_ID), 422, "same_account_transfer"),
+        (InvalidUsernameError("must be 3 to 32 characters"), 422, "invalid_username"),
+        (UsernameTakenError(), 409, "username_taken"),
+        (UserNotFoundError(SOME_ID), 401, "not_authenticated"),
+        (AuthenticationError("Not authenticated"), 401, "not_authenticated"),
+        (PermissionDeniedError(), 403, "forbidden"),
     ],
 )
 async def test_domain_error_maps_to_problem_response(
@@ -72,6 +82,35 @@ async def test_domain_error_maps_to_problem_response(
 @pytest.mark.parametrize("error_class", BankingError.__subclasses__())
 def test_every_banking_error_has_an_error_code(error_class: type[BankingError]) -> None:
     assert error_class in DOMAIN_ERROR_CODES
+
+
+async def test_not_authenticated_problem_has_www_authenticate_header(
+    app: FastAPI, api: httpx.AsyncClient
+) -> None:
+    async def raise_error() -> None:  # a test-only route
+        raise AuthenticationError("Not authenticated")
+
+    app.add_api_route("/test/raise", raise_error)
+
+    response = await api.get("/test/raise")
+
+    assert_problem(response, status=401, code="not_authenticated")
+    # RFC 6750 §3: a 401 for a bearer-token resource names the scheme.
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+async def test_other_domain_problems_have_no_www_authenticate_header(
+    app: FastAPI, api: httpx.AsyncClient
+) -> None:
+    async def raise_error() -> None:  # a test-only route
+        raise PermissionDeniedError
+
+    app.add_api_route("/test/raise", raise_error)
+
+    response = await api.get("/test/raise")
+
+    assert_problem(response, status=403, code="forbidden")
+    assert "www-authenticate" not in response.headers
 
 
 def test_every_error_code_has_exactly_one_status_source() -> None:
@@ -130,7 +169,9 @@ async def test_http_exception_with_unusual_status_gets_a_generic_title(
 async def test_missing_field_returns_422_validation_error_with_errors(
     api: httpx.AsyncClient,
 ) -> None:
-    response = await api.post("/api/v1/clients", json={})
+    response = await api.post(
+        "/api/v1/clients", json={"username": "ann.smith", "password": TEST_PASSWORD}
+    )
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"] == [

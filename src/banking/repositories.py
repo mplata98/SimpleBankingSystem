@@ -1,4 +1,4 @@
-"""Storage interfaces (repositories) for clients, accounts and the transaction ledger.
+"""Storage interfaces (repositories) for clients, accounts, the transaction ledger and users.
 
 These are ``typing.Protocol`` classes: structural interfaces. An implementation conforms by
 having matching methods, without inheriting from them (no ``implements``). mypy checks the match
@@ -16,6 +16,7 @@ from uuid import UUID
 from banking.account import Account
 from banking.client import Client
 from banking.transaction import Transaction
+from banking.user import User
 
 
 class ClientRepository(Protocol):
@@ -116,5 +117,38 @@ class TransactionRepository(Protocol):
         Raises:
             TypeError: If a bound is not a datetime.
             ValueError: If a bound is naive (no time zone), or start is after end.
+        """
+        ...
+
+
+class UserRepository(Protocol):
+    """Stores user logins. Implementations hand out copies.
+
+    There is no update() yet: nothing changes a stored user until CR 14 disables logins.
+    """
+
+    async def add(self, user: User) -> None:
+        """Stage a new user.
+
+        Raises:
+            TypeError: If user is not a User.
+            ValueError: If a user with this ID is already stored.
+            UsernameTakenError: If another user already has this username.
+        """
+        ...
+
+    async def get(self, user_id: UUID) -> User:
+        """Return a copy of the user.
+
+        Raises:
+            UserNotFoundError: If no user has this ID.
+        """
+        ...
+
+    async def get_by_username(self, username: str) -> User:
+        """Return a copy of the user with exactly this (lower-case) username.
+
+        Raises:
+            UserNotFoundError: If no user has this username.
         """
         ...

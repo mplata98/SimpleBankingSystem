@@ -8,17 +8,19 @@ import pytest
 import banking.in_memory
 from banking.account import Account
 from banking.client import Client
+from banking.exceptions import UserNotFoundError
 from banking.in_memory import (
     InMemoryAccountRepository,
     InMemoryClientRepository,
     InMemoryStorage,
     InMemoryTransactionRepository,
     InMemoryUnitOfWork,
+    InMemoryUserRepository,
 )
 from banking.money import Currency
-from banking.transaction import SYSTEM_USER_ID
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import fixed_clock, usd
+from banking.user import User
+from helpers import TEST_USER_ID, fixed_clock, usd
 
 OUTSIDE_BLOCK_MESSAGE = "Use the repositories inside 'async with uow:'"
 
@@ -37,11 +39,11 @@ async def test_exception_after_staging_two_updates_and_two_transactions_changes_
     # Arrange: a client with two USD accounts of 100.00 each, committed.
     source = Account(client.id, Currency.USD)
     source_opening = source.deposit(
-        usd("100.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("100.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
     target = Account(client.id, Currency.USD)
     target_opening = target.deposit(
-        usd("100.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("100.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
     async with new_uow() as uow:
         await uow.clients.add(client)
@@ -57,10 +59,10 @@ async def test_exception_after_staging_two_updates_and_two_transactions_changes_
             loaded_source = await uow.accounts.get(source.id)
             loaded_target = await uow.accounts.get(target.id)
             debit = loaded_source.withdraw(
-                usd("30.00"), client=owner, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+                usd("30.00"), client=owner, performed_by=TEST_USER_ID, clock=fixed_clock
             )
             credit = loaded_target.deposit(
-                usd("30.00"), client=owner, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+                usd("30.00"), client=owner, performed_by=TEST_USER_ID, clock=fixed_clock
             )
             await uow.accounts.update(loaded_source)
             await uow.accounts.update(loaded_target)
@@ -92,7 +94,7 @@ async def test_staged_changes_are_invisible_to_other_units_of_work_until_exit(
 
     async with new_uow() as uow:
         loaded = await uow.accounts.get(account.id)
-        loaded.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        loaded.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
         await uow.accounts.update(loaded)
         async with new_uow() as other:
             seen_before_exit = await other.accounts.get(account.id)
@@ -149,7 +151,7 @@ async def test_entering_an_active_unit_of_work_raises_runtime_error(
                 pass
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions"])
+@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users"])
 def test_repositories_before_entering_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -159,7 +161,7 @@ def test_repositories_before_entering_raise_runtime_error(
         getattr(uow, name)
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions"])
+@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users"])
 async def test_repositories_after_exit_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -203,7 +205,7 @@ async def test_concurrent_units_of_work_keep_their_changes_apart(
         async with new_uow() as uow:
             loaded = await uow.accounts.get(first.id)
             loaded.deposit(
-                usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+                usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
             )
             await uow.accounts.update(loaded)
             await asyncio.sleep(0)  # a yield point, not a delay: lets the other coroutine run
@@ -212,7 +214,7 @@ async def test_concurrent_units_of_work_keep_their_changes_apart(
         async with new_uow() as uow:
             loaded = await uow.accounts.get(second.id)
             loaded.deposit(
-                usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+                usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
             )
             await uow.accounts.update(loaded)
             await asyncio.sleep(0)  # a yield point, not a delay: lets the other coroutine run
@@ -239,7 +241,40 @@ async def test_storage_repr_shows_counts_not_contents(
         await uow.accounts.add(account)
 
     # Counts only: client names are personal data, and reprs end up in logs.
-    assert repr(storage) == "InMemoryStorage(clients=1, accounts=1, transactions=0)"
+    assert repr(storage) == "InMemoryStorage(clients=1, accounts=1, transactions=0, users=0)"
+
+
+async def test_users_are_committed_on_normal_exit(new_uow: UnitOfWorkFactory, user: User) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+    async with new_uow() as uow:
+        loaded = await uow.users.get(user.id)
+    assert loaded.id == user.id
+
+
+async def test_users_are_discarded_on_error(new_uow: UnitOfWorkFactory, user: User) -> None:
+    async def add_then_crash() -> None:
+        async with new_uow() as uow:
+            await uow.users.add(user)
+            raise SimulatedCrashError
+
+    with pytest.raises(SimulatedCrashError):
+        await add_then_crash()
+
+    async with new_uow() as uow:
+        with pytest.raises(UserNotFoundError):
+            await uow.users.get(user.id)
+
+
+async def test_storage_repr_counts_users(
+    storage: InMemoryStorage, new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+    # A count, never usernames: they are personal data.
+    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=1)"
 
 
 async def test_unit_of_work_repr_shows_whether_active(new_uow: UnitOfWorkFactory) -> None:
@@ -262,4 +297,5 @@ def test_in_memory_names_are_importable_from_subpackage() -> None:
         InMemoryStorage.__name__,
         InMemoryTransactionRepository.__name__,
         InMemoryUnitOfWork.__name__,
+        InMemoryUserRepository.__name__,
     }

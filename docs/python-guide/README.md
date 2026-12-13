@@ -11,7 +11,7 @@ pages in order; each one points at real files you can open next to it.
 6. [Pythonic practices](06-pythonic-practices.md): idioms, patterns and Java habits to unlearn. Also the repo's coding standard.
 7. [Testing with pytest](07-testing.md): testing conventions and practices. Also the repo's testing standard.
 8. [Async with asyncio](08-async.md): async/await, tasks, locks, pitfalls and testing. Also the repo's async standard.
-9. [Web APIs with FastAPI](09-fastapi.md): routes, schemas, dependency injection, errors and API tests. Also the repo's API standard.
+9. [Web APIs with FastAPI](09-fastapi.md): routes, schemas, dependency injection, errors, authentication and API tests. Also the repo's API standard.
 
 ---
 

@@ -10,8 +10,10 @@ import httpx
 import pytest
 
 from banking.account import Account
+from banking.bank import Bank
 from banking.transaction import MAX_TITLE_LENGTH, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
+from banking.user import User
 from helpers import UNKNOWN_ID, assert_problem, close_in_storage
 
 
@@ -253,3 +255,82 @@ async def test_transfer_with_malformed_body_returns_422_validation_error(
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"][0]["loc"] == loc
+
+
+# Ownership (CR 11). `customer_api` is Ann Smith (owner of `opened_account`); Ben Jones's
+# `opened_other_account` is foreign to her. She may send *to* it, never *from* it.
+
+
+async def test_customer_transfer_from_foreign_account_returns_the_same_404_as_an_unknown_account(
+    customer_api: httpx.AsyncClient, opened_account: Account, opened_other_account: Account
+) -> None:
+    foreign = await customer_api.post(
+        "/api/v1/transfers", json=transfer_body(opened_other_account.id, opened_account.id)
+    )
+    unknown = await customer_api.post(
+        "/api/v1/transfers", json=transfer_body(UNKNOWN_ID, opened_account.id)
+    )
+
+    assert_problem(foreign, status=404, code="account_not_found")
+    assert foreign.text == unknown.text.replace(str(UNKNOWN_ID), str(opened_other_account.id))
+
+
+async def test_customer_transfer_to_foreign_account_returns_201(
+    customer_api: httpx.AsyncClient,
+    api: httpx.AsyncClient,
+    opened_account: Account,
+    opened_other_account: Account,
+) -> None:
+    response = await customer_api.post(
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id, amount="30.00"),
+    )
+
+    assert response.status_code == 201
+    receiver = (await api.get(f"/api/v1/accounts/{opened_other_account.id}")).json()
+    assert receiver["balance"] == {"amount": "130.00", "currency": "USD"}
+
+
+async def test_customer_transfer_to_foreign_closed_account_returns_409_account_closed(
+    customer_api: httpx.AsyncClient,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+) -> None:
+    await close_in_storage(new_uow, opened_other_account.id)
+
+    response = await customer_api.post(
+        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+    )
+
+    # Told on purpose (plan Q8): the sender needs to know why the transfer failed.
+    assert_problem(response, status=409, code="account_closed")
+
+
+async def test_customer_transfer_to_unknown_account_returns_404_account_not_found(
+    customer_api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await customer_api.post(
+        "/api/v1/transfers", json=transfer_body(opened_account.id, UNKNOWN_ID)
+    )
+
+    assert_problem(response, status=404, code="account_not_found")
+    assert response.json()["detail"] == f"Account {UNKNOWN_ID} not found"
+
+
+async def test_transfer_records_the_logged_in_user(
+    customer_api: httpx.AsyncClient,
+    bank: Bank,
+    admin: User,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+) -> None:
+    await customer_api.post(
+        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+    )
+
+    sender = await bank.statement(opened_account.id, actor=admin)
+    receiver = await bank.statement(opened_other_account.id, actor=admin)
+    assert sender.transactions[-1].performed_by == customer.id
+    assert receiver.transactions[-1].performed_by == customer.id

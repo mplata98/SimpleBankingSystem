@@ -8,9 +8,9 @@ from uuid import UUID, uuid4
 import pytest
 
 from banking.in_memory import InMemoryTransactionRepository
-from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType
+from banking.transaction import Transaction, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import FIXED_TIME, usd
+from helpers import FIXED_TIME, TEST_USER_ID, usd
 
 CLIENT_ID: Final = UUID(int=1)
 ACCOUNT_ID: Final = UUID(int=2)
@@ -37,7 +37,7 @@ def deposit_at(account_id: UUID, timestamp: datetime) -> Transaction:
         amount=usd("10.00"),
         timestamp=timestamp,
         balance_after=usd("10.00"),
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
     )
 
 

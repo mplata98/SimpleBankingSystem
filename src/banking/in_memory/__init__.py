@@ -8,6 +8,7 @@ from banking.in_memory.account_repository import InMemoryAccountRepository
 from banking.in_memory.client_repository import InMemoryClientRepository
 from banking.in_memory.transaction_repository import InMemoryTransactionRepository
 from banking.in_memory.unit_of_work import InMemoryStorage, InMemoryUnitOfWork
+from banking.in_memory.user_repository import InMemoryUserRepository
 
 __all__ = [
     "InMemoryAccountRepository",
@@ -15,4 +16,5 @@ __all__ = [
     "InMemoryStorage",
     "InMemoryTransactionRepository",
     "InMemoryUnitOfWork",
+    "InMemoryUserRepository",
 ]

@@ -28,6 +28,11 @@ class ErrorCode(StrEnum):
     INVALID_CLIENT_NAME = "invalid_client_name"
     INVALID_TRANSFER_TITLE = "invalid_transfer_title"
     SAME_ACCOUNT_TRANSFER = "same_account_transfer"
+    # Users and logins (CR 11).
+    NOT_AUTHENTICATED = "not_authenticated"
+    FORBIDDEN = "forbidden"
+    INVALID_USERNAME = "invalid_username"
+    USERNAME_TAKEN = "username_taken"
 
 
 class FieldError(BaseModel):

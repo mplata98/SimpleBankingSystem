@@ -11,6 +11,9 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard]>=0.168",  # web framework + uvicorn server + fastapi CLI
     "pydantic>=2.14",  # request/response schemas; api/ imports it directly
+    "pydantic-settings>=2.16",  # typed settings from BANKING_* environment variables and .env
+    "pyjwt>=2.15",  # JWT access tokens (encode and decode, HS256)
+    "pwdlib[argon2]>=0.4",  # Argon2id password hashing (pulls in argon2-cffi)
 ]
 
 [project.optional-dependencies]

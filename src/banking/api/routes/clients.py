@@ -1,17 +1,28 @@
-"""Routes under /clients: create, list, get and rename clients, and open their accounts."""
+"""Routes under /clients: create, list, get and rename clients, and open their accounts.
 
+For admins only: the router's dependency checks the role for every route, including routes
+added later, so no route can forget it.
+"""
+
+import asyncio
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 
-from banking.api.dependencies import BankDep
+from banking.api.dependencies import AdminDep, BankDep, require_admin
 from banking.api.errors import problem_responses
 from banking.api.schemas.accounts import AccountOpen, AccountOut
 from banking.api.schemas.clients import ClientCreate, ClientOut, ClientRename
 from banking.api.schemas.problems import ErrorCode
+from banking.api.security import hash_password
 from banking.money import Money
 
-router = APIRouter(prefix="/clients", tags=["clients"])
+router = APIRouter(
+    prefix="/clients",
+    tags=["clients"],
+    dependencies=[Depends(require_admin)],  # 401 without a token, 403 for a customer
+    responses=problem_responses(ErrorCode.NOT_AUTHENTICATED, ErrorCode.FORBIDDEN),
+)
 
 # Paths are "" rather than "/": with the prefix, "" is /clients, while "/" would be /clients/
 # and FastAPI would answer /clients with a redirect.
@@ -22,11 +33,22 @@ router = APIRouter(prefix="/clients", tags=["clients"])
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
-    responses=problem_responses(ErrorCode.INVALID_CLIENT_NAME, ErrorCode.VALIDATION_ERROR),
+    responses=problem_responses(
+        ErrorCode.INVALID_CLIENT_NAME,
+        ErrorCode.INVALID_USERNAME,
+        ErrorCode.USERNAME_TAKEN,
+        ErrorCode.VALIDATION_ERROR,
+    ),
 )
 async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
-    """Register a new client."""
-    return ClientOut.from_domain(await bank.create_client(body.name))
+    """Register a new client together with its customer login (username and password)."""
+    # Argon2 takes tens of milliseconds of CPU on purpose: in a worker thread, the event loop
+    # keeps serving other requests meanwhile. Only the hash goes on to Bank.
+    password_hash = await asyncio.to_thread(hash_password, body.password.get_secret_value())
+    client = await bank.create_client(
+        body.name, username=body.username, password_hash=password_hash
+    )
+    return ClientOut.from_domain(client)
 
 
 @router.get("")
@@ -63,10 +85,16 @@ async def rename_client(client_id: UUID, body: ClientRename, bank: BankDep) -> C
         ErrorCode.CLIENT_NOT_FOUND, ErrorCode.INVALID_AMOUNT, ErrorCode.VALIDATION_ERROR
     ),
 )
-async def open_account(client_id: UUID, body: AccountOpen, bank: BankDep) -> AccountOut:
+async def open_account(
+    client_id: UUID, body: AccountOpen, bank: BankDep, admin: AdminDep
+) -> AccountOut:
     """Open an account for the client, with an optional initial balance (default 0.00)."""
     # Parsing the text into Money is input conversion, not a business rule. It runs before the
     # client lookup, so a bad amount for an unknown client is a 422, not a 404.
     initial_balance = Money.parse(body.initial_balance, body.currency)
-    account = await bank.open_account(client_id, body.currency, initial_balance)
+    # The admin who opens the account is recorded on its opening deposit. AdminDep is the same
+    # require_admin as the router's: FastAPI caches a dependency per request, so it runs once.
+    account = await bank.open_account(
+        client_id, body.currency, initial_balance, performed_by=admin.id
+    )
     return AccountOut.from_domain(account)

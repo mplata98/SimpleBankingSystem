@@ -7,8 +7,8 @@ from uuid import UUID
 
 import pytest
 
-from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType, utc_now
-from helpers import FIXED_TIME, usd
+from banking.transaction import Transaction, TransactionType, utc_now
+from helpers import FIXED_TIME, TEST_USER_ID, usd
 
 ACCOUNT_ID = UUID("11111111-1111-4111-8111-111111111111")
 CLIENT_ID = UUID("22222222-2222-4222-8222-222222222222")
@@ -25,7 +25,7 @@ def transaction() -> Transaction:
         amount=usd("100.00"),
         timestamp=FIXED_TIME,
         balance_after=usd("100.00"),
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
     )
 
 
@@ -155,7 +155,7 @@ def test_repr_shows_field_names_and_values(transaction: Transaction) -> None:
         "amount=Money(Decimal('100.00'), Currency.USD), "
         "timestamp=datetime.datetime(2026, 1, 15, 9, 30, tzinfo=datetime.timezone.utc), "
         "balance_after=Money(Decimal('100.00'), Currency.USD), "
-        "performed_by=UUID('00000000-0000-0000-0000-000000000000'), "
+        "performed_by=UUID('00000000-0000-4000-8000-0000000000aa'), "
         f"id={transaction.id!r}, "
         "transfer_id=None, "
         "title=None)"

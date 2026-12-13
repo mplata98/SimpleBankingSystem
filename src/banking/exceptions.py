@@ -101,3 +101,51 @@ class AccountNotFoundError(BankingError):
     def __init__(self, account_id: UUID) -> None:
         super().__init__(f"Account {account_id} not found")
         self.account_id = account_id
+
+
+# Users and logins (CR 11). No message holds a username: usernames are personal data too.
+
+
+class InvalidUsernameError(BankingError):
+    """A username breaks the rules: 3 to 32 ASCII letters, digits, '.', '_' or '-'."""
+
+    def __init__(self, reason: str) -> None:
+        # The rejected username is left out on purpose, like the client name.
+        super().__init__(f"Invalid username: {reason}")
+        self.reason = reason
+
+
+class UsernameTakenError(BankingError):
+    """Another user already has this username (compared case-insensitively)."""
+
+    def __init__(self) -> None:
+        super().__init__("Username is already taken")
+
+
+class UserNotFoundError(BankingError):
+    """No user with the given ID (or, for a lookup by username, that username) is stored."""
+
+    def __init__(self, user_id: UUID | None = None) -> None:
+        # None for a lookup by username, which is left out of the message.
+        super().__init__("User not found" if user_id is None else f"User {user_id} not found")
+        self.user_id = user_id
+
+
+class AuthenticationError(BankingError):
+    """Who the caller is could not be established: no, bad or expired token, or failed login.
+
+    Raised only by the API layer, but defined here so the one BankingError handler maps it.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+# Not named PermissionError: that builtin is an OSError for file permissions, and shadowing it
+# would be a trap for every module that imports this one.
+class PermissionDeniedError(BankingError):
+    """The caller is authenticated but lacks the role the action needs."""
+
+    def __init__(self) -> None:
+        super().__init__("This action requires the ADMIN role")

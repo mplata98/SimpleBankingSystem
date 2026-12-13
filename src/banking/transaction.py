@@ -14,9 +14,6 @@ from banking.money import Money
 type Clock = Callable[[], datetime]
 """A function returning the current time; injected so tests can use a fixed time."""
 
-SYSTEM_USER_ID: Final = UUID(int=0)
-"""performed_by for operations until authentication exists (CR 11): the nil UUID."""
-
 MAX_TITLE_LENGTH: Final = 140
 """Maximum length of a transfer title, counted after stripping surrounding whitespace."""
 
@@ -60,7 +57,7 @@ class Transaction:
     # No default on purpose: default_factory=datetime.now would hide the clock from tests.
     timestamp: datetime  # timezone-aware UTC, from the injected clock
     balance_after: Money
-    performed_by: UUID  # user ID; SYSTEM_USER_ID until CR 11
+    performed_by: UUID  # the ID of the User who made the change (the logged-in user)
     id: UUID = field(default_factory=uuid4)
     transfer_id: UUID | None = None  # shared by a transfer's two entries
     title: str | None = None  # a transfer's title

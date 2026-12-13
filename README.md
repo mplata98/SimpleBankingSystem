@@ -68,7 +68,7 @@ also the coding standards that humans and AI agents follow in this repo.
 | 6 | [Pythonic practices](docs/python-guide/06-pythonic-practices.md) | Idioms, patterns, Java habits to unlearn |
 | 7 | [Testing with pytest](docs/python-guide/07-testing.md) | Testing conventions and practices |
 | 8 | [Async with asyncio](docs/python-guide/08-async.md) | async/await, tasks, locks, pitfalls |
-| 9 | [Web APIs with FastAPI](docs/python-guide/09-fastapi.md) | Routes, schemas, dependency injection, API tests |
+| 9 | [Web APIs with FastAPI](docs/python-guide/09-fastapi.md) | Routes, schemas, dependency injection, authentication, API tests |
 
 ### Claude guide
 
@@ -110,6 +110,9 @@ pip install -e ".[dev]"
 pre-commit install    # enable the secret-scanning git hook
 pytest
 ```
+
+To run the API (`fastapi dev src/banking/api/main.py`, docs at `/docs`), first set the
+`BANKING_*` variables described in [development.md](docs/project/development.md#configuration).
 
 ## Quality checks
 

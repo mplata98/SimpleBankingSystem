@@ -22,12 +22,11 @@ from banking.exceptions import (
 from banking.money import MAX_AMOUNT, Currency, Money
 from banking.transaction import (
     MAX_TITLE_LENGTH,
-    SYSTEM_USER_ID,
     Clock,
     Transaction,
     TransactionType,
 )
-from helpers import FIXED_TIME, fixed_clock, usd
+from helpers import FIXED_TIME, TEST_USER_ID, fixed_clock, usd
 
 ZERO_USD = Money(Decimal("0"), Currency.USD)
 
@@ -98,7 +97,7 @@ def test_account_non_currency_raises_type_error(client: Client, value: object) -
 
 
 def test_deposit_increases_balance(account: Account, client: Client) -> None:
-    account.deposit(usd("50.25"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+    account.deposit(usd("50.25"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == usd("150.25")
 
@@ -125,7 +124,7 @@ def test_deposit_returns_deposit_transaction(account: Account, client: Client) -
 def test_deposit_without_clock_uses_current_utc_time(account: Account, client: Client) -> None:
     before = datetime.now(UTC)
 
-    transaction = account.deposit(usd("1.00"), client=client, performed_by=SYSTEM_USER_ID)
+    transaction = account.deposit(usd("1.00"), client=client, performed_by=TEST_USER_ID)
 
     after = datetime.now(UTC)
     assert before <= transaction.timestamp <= after
@@ -134,7 +133,7 @@ def test_deposit_without_clock_uses_current_utc_time(account: Account, client: C
 
 def test_transaction_keeps_client_name_after_rename(account: Account, client: Client) -> None:
     transaction = account.deposit(
-        usd("1.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("1.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
 
     client.rename("Ann Jones")
@@ -146,7 +145,7 @@ def test_transaction_keeps_client_name_after_rename(account: Account, client: Cl
 
 
 def test_withdraw_reduces_balance(account: Account, client: Client) -> None:
-    account.withdraw(usd("30.25"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+    account.withdraw(usd("30.25"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == usd("69.75")
 
@@ -169,7 +168,7 @@ def test_withdraw_returns_withdrawal_transaction(account: Account, client: Clien
 
 
 def test_withdraw_entire_balance_leaves_zero(account: Account, client: Client) -> None:
-    account.withdraw(usd("100.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+    account.withdraw(usd("100.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == ZERO_USD
 
@@ -181,16 +180,12 @@ def test_withdraw_more_than_balance_raises_insufficient_funds(
         InsufficientFundsError,
         match=re.escape("Insufficient funds: requested 100.01 USD, balance is 100.00 USD"),
     ):
-        account.withdraw(
-            usd("100.01"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        )
+        account.withdraw(usd("100.01"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
 
 def test_failed_withdrawal_leaves_balance_unchanged(account: Account, client: Client) -> None:
     with pytest.raises(InsufficientFundsError):
-        account.withdraw(
-            usd("500.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        )
+        account.withdraw(usd("500.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == usd("100.00")
 
@@ -209,9 +204,7 @@ def test_operation_non_positive_amount_raises_invalid_amount(
     account: Account, client: Client, operation: Callable[..., Transaction], amount: str
 ) -> None:
     with pytest.raises(InvalidAmountError, match=re.escape("must be positive")):
-        operation(
-            account, usd(amount), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        )
+        operation(account, usd(amount), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
 
 @OPERATIONS
@@ -221,7 +214,7 @@ def test_operation_in_other_currency_raises_currency_mismatch(
     euros = Money(Decimal("10.00"), Currency.EUR)
 
     with pytest.raises(CurrencyMismatchError, match=re.escape("cannot combine USD with EUR")):
-        operation(account, euros, client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        operation(account, euros, client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
 
 @OPERATIONS
@@ -232,7 +225,7 @@ def test_operation_on_closed_account_raises_account_closed(
 
     with pytest.raises(AccountClosedError, match=re.escape(f"Account {account.id} is closed")):
         operation(
-            account, usd("10.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+            account, usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
         )
 
     assert account.balance == usd("100.00")
@@ -248,7 +241,7 @@ def test_rejected_operation_leaves_balance_unchanged(
     account: Account, client: Client, operation: Callable[..., Transaction], money: Money
 ) -> None:
     with pytest.raises(BankingError):
-        operation(account, money, client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        operation(account, money, client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == usd("100.00")
 
@@ -259,7 +252,7 @@ def test_operation_non_money_raises_type_error(
     account: Account, client: Client, operation: Callable[..., Transaction], value: object
 ) -> None:
     with pytest.raises(TypeError, match=re.escape("Account operations take Money")):
-        operation(account, value, client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        operation(account, value, client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
 
 @OPERATIONS
@@ -268,9 +261,7 @@ def test_operation_with_non_client_raises_type_error(
     account: Account, operation: Callable[..., Transaction], value: object
 ) -> None:
     with pytest.raises(TypeError, match=re.escape("client must be a Client")):
-        operation(
-            account, usd("10.00"), client=value, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        )
+        operation(account, usd("10.00"), client=value, performed_by=TEST_USER_ID, clock=fixed_clock)
 
 
 @OPERATIONS
@@ -284,7 +275,7 @@ def test_operation_with_other_clients_object_raises_value_error(
             account,
             usd("10.00"),
             client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -298,7 +289,7 @@ def test_operation_with_naive_clock_raises_value_error_and_keeps_balance(
 
     with pytest.raises(ValueError, match=re.escape("must be timezone-aware UTC")):
         operation(
-            account, usd("10.00"), client=client, performed_by=SYSTEM_USER_ID, clock=naive_clock
+            account, usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=naive_clock
         )
 
     assert account.balance == usd("100.00")
@@ -313,7 +304,7 @@ def test_deposit_beyond_maximum_balance_raises_invalid_amount_and_keeps_balance(
         account.deposit(
             usd("999999999999999.99"),
             client=client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -325,7 +316,7 @@ def test_deposit_beyond_maximum_balance_raises_invalid_amount_and_keeps_balance(
 
 def test_open_with_positive_initial_balance_records_opening_deposit(client: Client) -> None:
     account, opening = Account.open(
-        client, Currency.USD, usd("250.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, usd("250.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
 
     assert account.client_id == client.id
@@ -341,7 +332,7 @@ def test_open_with_positive_initial_balance_records_opening_deposit(client: Clie
 
 def test_open_with_zero_initial_balance_records_no_transaction(client: Client) -> None:
     account, opening = Account.open(
-        client, Currency.USD, ZERO_USD, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, ZERO_USD, performed_by=TEST_USER_ID, clock=fixed_clock
     )
 
     assert account.balance == ZERO_USD
@@ -350,7 +341,7 @@ def test_open_with_zero_initial_balance_records_no_transaction(client: Client) -
 
 def test_open_with_negative_initial_balance_raises_invalid_amount(client: Client) -> None:
     with pytest.raises(InvalidAmountError, match=re.escape("opening balance must not be negative")):
-        Account.open(client, Currency.USD, usd("-0.01"), performed_by=SYSTEM_USER_ID)
+        Account.open(client, Currency.USD, usd("-0.01"), performed_by=TEST_USER_ID)
 
 
 def test_open_with_initial_balance_in_other_currency_raises_currency_mismatch(
@@ -359,7 +350,7 @@ def test_open_with_initial_balance_in_other_currency_raises_currency_mismatch(
     euros = Money(Decimal("10.00"), Currency.EUR)
 
     with pytest.raises(CurrencyMismatchError, match=re.escape("cannot combine USD with EUR")):
-        Account.open(client, Currency.USD, euros, performed_by=SYSTEM_USER_ID)
+        Account.open(client, Currency.USD, euros, performed_by=TEST_USER_ID)
 
 
 @pytest.mark.parametrize("value", [Decimal("10"), "10", None], ids=["decimal", "str", "none"])
@@ -367,18 +358,18 @@ def test_open_with_non_money_initial_balance_raises_type_error(
     client: Client, value: object
 ) -> None:
     with pytest.raises(TypeError, match=re.escape("initial_balance must be Money")):
-        Account.open(client, Currency.USD, value, performed_by=SYSTEM_USER_ID)  # type: ignore[arg-type]  # runtime guard
+        Account.open(client, Currency.USD, value, performed_by=TEST_USER_ID)  # type: ignore[arg-type]  # runtime guard
 
 
 @pytest.mark.parametrize("value", [None, "Ann Smith", uuid4()], ids=["none", "str", "uuid"])
 def test_open_with_non_client_raises_type_error(value: object) -> None:
     with pytest.raises(TypeError, match=re.escape("client must be a Client")):
-        Account.open(value, Currency.USD, ZERO_USD, performed_by=SYSTEM_USER_ID)  # type: ignore[arg-type]  # runtime guard
+        Account.open(value, Currency.USD, ZERO_USD, performed_by=TEST_USER_ID)  # type: ignore[arg-type]  # runtime guard
 
 
 def test_open_with_plain_string_currency_raises_type_error(client: Client) -> None:
     with pytest.raises(TypeError, match=re.escape("Account currency must be a Currency")):
-        Account.open(client, "USD", ZERO_USD, performed_by=SYSTEM_USER_ID)  # type: ignore[arg-type]  # runtime guard
+        Account.open(client, "USD", ZERO_USD, performed_by=TEST_USER_ID)  # type: ignore[arg-type]  # runtime guard
 
 
 # ---------- Invariant: balance == sum of transactions ----------
@@ -386,19 +377,15 @@ def test_open_with_plain_string_currency_raises_type_error(client: Client) -> No
 
 def test_balance_equals_sum_of_transactions(client: Client) -> None:
     account, opening = Account.open(
-        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     assert opening is not None  # narrows the type for mypy
     transactions = [
         opening,
-        account.deposit(
-            usd("50.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        ),
+        account.deposit(usd("50.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock),
+        account.withdraw(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock),
         account.withdraw(
-            usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
-        ),
-        account.withdraw(
-            usd("120.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+            usd("120.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
         ),
     ]
 
@@ -437,7 +424,7 @@ def other_client() -> Client:
 def other_account(other_client: Client) -> Account:
     """An open USD account of ``other_client`` holding 100.00 USD (not stored)."""
     account, _ = Account.open(
-        other_client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        other_client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     return account
 
@@ -481,7 +468,7 @@ def test_transfer_entries_share_transfer_id_timestamp_and_title(
         usd("30.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         title="Rent",
         clock=fixed_clock,
     )
@@ -496,10 +483,10 @@ def test_balance_equals_sum_of_transactions_after_transfers(
     client: Client, other_client: Client
 ) -> None:
     sender, sender_opening = Account.open(
-        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     receiver, receiver_opening = Account.open(
-        other_client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        other_client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     assert sender_opening is not None  # narrows the types for mypy
     assert receiver_opening is not None
@@ -508,7 +495,7 @@ def test_balance_equals_sum_of_transactions_after_transfers(
         usd("30.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
     second_out, second_in = receiver.transfer_to(
@@ -516,7 +503,7 @@ def test_balance_equals_sum_of_transactions_after_transfers(
         usd("50.00"),
         client=other_client,
         receiver_client=client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
     third_out, third_in = sender.transfer_to(
@@ -524,7 +511,7 @@ def test_balance_equals_sum_of_transactions_after_transfers(
         usd("120.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
     fourth_out, fourth_in = receiver.transfer_to(
@@ -532,7 +519,7 @@ def test_balance_equals_sum_of_transactions_after_transfers(
         usd("0.01"),
         client=other_client,
         receiver_client=client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
     sender_entries = [sender_opening, first_out, second_in, third_out, fourth_in]
@@ -559,7 +546,7 @@ def test_transfer_to_same_account_raises_same_account_transfer(
             usd("10.00"),
             client=client,
             receiver_client=client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -578,7 +565,7 @@ def test_transfer_to_non_account_raises_type_error(
             usd("10.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -590,7 +577,7 @@ def test_transfer_to_account_in_other_currency_raises_currency_mismatch(
         other_client,
         Currency.EUR,
         Money(Decimal("0.00"), Currency.EUR),
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
 
@@ -602,7 +589,7 @@ def test_transfer_to_account_in_other_currency_raises_currency_mismatch(
             usd("10.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -620,7 +607,7 @@ def test_transfer_with_closed_account_raises_account_closed(
             usd("10.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -640,7 +627,7 @@ def test_transfer_more_than_balance_raises_insufficient_funds(
             usd("100.01"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -681,7 +668,7 @@ def test_rejected_transfer_leaves_both_balances_unchanged(
             money,
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=clock,
         )
 
@@ -696,7 +683,7 @@ def test_transfer_to_full_account_raises_and_leaves_both_balances_unchanged(
         other_client,
         Currency.USD,
         Money(MAX_AMOUNT, Currency.USD),
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
 
@@ -712,7 +699,7 @@ def test_transfer_to_full_account_raises_and_leaves_both_balances_unchanged(
             usd("1.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             clock=fixed_clock,
         )
 
@@ -728,7 +715,7 @@ def test_transfer_without_title_records_none(
         usd("10.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
 
@@ -744,7 +731,7 @@ def test_transfer_strips_title(
         usd("10.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         title="  Rent  ",
         clock=fixed_clock,
     )
@@ -762,7 +749,7 @@ def test_transfer_accepts_title_of_maximum_length(
         usd("10.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         title=title,
         clock=fixed_clock,
     )
@@ -793,7 +780,7 @@ def test_transfer_with_invalid_title_raises_invalid_transfer_title(
             usd("10.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             title=title,
             clock=fixed_clock,
         )
@@ -813,7 +800,7 @@ def test_transfer_with_non_str_title_raises_type_error(
             usd("10.00"),
             client=client,
             receiver_client=other_client,
-            performed_by=SYSTEM_USER_ID,
+            performed_by=TEST_USER_ID,
             title=42,
             clock=fixed_clock,
         )

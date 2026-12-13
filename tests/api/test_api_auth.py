@@ -1,0 +1,150 @@
+"""Tests for POST /auth/token (routes/auth.py): the OAuth2 password-flow login.
+
+These tests log in for real (an Argon2 verify each). Other API tests mint their tokens with
+create_access_token instead (helpers.bearer), which is much faster.
+"""
+
+import httpx
+import jwt
+import pytest
+
+from banking.bank import Bank
+from banking.unit_of_work import UnitOfWorkFactory
+from banking.user import Role, User
+from helpers import TEST_PASSWORD, TEST_PASSWORD_HASH, TEST_SECRET_KEY, add_client, assert_problem
+
+LOGIN = "/api/v1/auth/token"
+
+
+def credentials(username: str = "ann.smith", password: str = TEST_PASSWORD) -> dict[str, str]:
+    """The login form: OAuth2 sends it as application/x-www-form-urlencoded, not JSON."""
+    return {"username": username, "password": password}
+
+
+async def test_login_returns_a_bearer_token(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    response = await anonymous_api.post(LOGIN, data=credentials())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"access_token", "token_type", "expires_in"}
+    assert body["token_type"] == "bearer"
+    assert body["expires_in"] == 1800  # the settings' 30 minutes, in seconds
+    assert response.headers["cache-control"] == "no-store"  # RFC 6749 §5.1: never cache tokens
+
+
+async def test_login_token_expires_after_the_configured_minutes(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    response = await anonymous_api.post(LOGIN, data=credentials())
+
+    # Decoded with the key and a pinned algorithm: the pattern to copy, never
+    # verify_signature=False.
+    claims = jwt.decode(response.json()["access_token"], TEST_SECRET_KEY, algorithms=["HS256"])
+    assert claims["exp"] - claims["iat"] == 1800
+    assert claims["sub"] == str(customer.id)
+
+
+async def test_login_token_grants_access_to_me(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    token = (await anonymous_api.post(LOGIN, data=credentials())).json()["access_token"]
+
+    response = await anonymous_api.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(customer.id)
+
+
+async def test_login_username_is_case_insensitive(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    response = await anonymous_api.post(LOGIN, data=credentials(username="Ann.Smith"))
+
+    assert response.status_code == 200
+
+
+async def test_login_with_wrong_password_returns_401_not_authenticated(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    response = await anonymous_api.post(LOGIN, data=credentials(password="wrong-password-0000"))
+
+    assert_problem(response, status=401, code="not_authenticated")
+    assert response.json()["detail"] == "Incorrect username or password"
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+async def test_login_with_unknown_username_returns_the_same_401_as_a_wrong_password(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    unknown = await anonymous_api.post(LOGIN, data=credentials(username="nobody"))
+    wrong = await anonymous_api.post(LOGIN, data=credentials(password="wrong-password-0000"))
+
+    # The whole body and the headers that matter: nothing tells which usernames exist.
+    assert unknown.status_code == wrong.status_code == 401
+    assert unknown.json() == wrong.json()
+    assert unknown.headers["www-authenticate"] == wrong.headers["www-authenticate"]
+
+
+@pytest.mark.parametrize(
+    "username",
+    ["a" * 200, "ann smith", "Kelvin"],
+    ids=["too-long", "space", "kelvin-sign"],
+)
+async def test_login_with_malformed_username_returns_the_same_401_as_a_wrong_password(
+    anonymous_api: httpx.AsyncClient, bank: Bank, username: str
+) -> None:
+    # "kelvin" exists: its KELVIN SIGN spelling lowercases to it, and must still not log in.
+    await add_client(bank, "Kelvin Klein", username="kelvin")
+
+    malformed = await anonymous_api.post(LOGIN, data=credentials(username=username))
+    wrong = await anonymous_api.post(
+        LOGIN, data=credentials(username="kelvin", password="wrong-password-0000")
+    )
+
+    assert malformed.status_code == 401
+    assert malformed.json() == wrong.json()
+
+
+async def test_login_with_empty_username_returns_422_validation_error(
+    anonymous_api: httpx.AsyncClient,
+) -> None:
+    # FastAPI treats an empty form field as a missing one: a 422 before any lookup, which
+    # says nothing about which usernames exist.
+    response = await anonymous_api.post(LOGIN, data=credentials(username=""))
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"][0]["loc"] == ["body", "username"]
+
+
+async def test_login_of_inactive_user_returns_401_not_authenticated(
+    anonymous_api: httpx.AsyncClient, new_uow: UnitOfWorkFactory
+) -> None:
+    former = User(username="former.admin", password_hash=TEST_PASSWORD_HASH, role=Role.ADMIN)
+    former.is_active = False  # stored directly: Bank can't deactivate a user until CR 14
+    async with new_uow() as uow:
+        await uow.users.add(former)
+
+    response = await anonymous_api.post(LOGIN, data=credentials(username="former.admin"))
+
+    assert_problem(response, status=401, code="not_authenticated")
+    assert response.json()["detail"] == "Incorrect username or password"  # as a wrong password
+
+
+async def test_login_without_password_returns_422_validation_error(
+    anonymous_api: httpx.AsyncClient,
+) -> None:
+    response = await anonymous_api.post(LOGIN, data={"username": "ann.smith"})
+
+    assert_problem(response, status=422, code="validation_error")
+    errors = response.json()["errors"]
+    assert errors == [{"loc": ["body", "password"], "msg": "Field required", "type": "missing"}]
+
+
+async def test_login_with_wrong_password_does_not_echo_it(
+    anonymous_api: httpx.AsyncClient, customer: User
+) -> None:
+    response = await anonymous_api.post(LOGIN, data=credentials(password="wrong-password-0000"))
+
+    assert "wrong-password-0000" not in response.text

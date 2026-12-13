@@ -9,8 +9,7 @@ from banking.account import Account
 from banking.client import Client
 from banking.money import Currency, Money
 from banking.report import BalancesReport, ClientBalances
-from banking.transaction import SYSTEM_USER_ID
-from helpers import fixed_clock, usd
+from helpers import TEST_USER_ID, fixed_clock, usd
 
 
 def eur(amount: str) -> Money:
@@ -23,7 +22,7 @@ def open_account(client: Client, initial_balance: Money) -> Account:
         client,
         initial_balance.currency,
         initial_balance,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         clock=fixed_clock,
     )
     return account

@@ -12,6 +12,7 @@ from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
     AccountNotFoundError,
+    AuthenticationError,
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
@@ -19,12 +20,17 @@ from banking.exceptions import (
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
+    InvalidUsernameError,
+    PermissionDeniedError,
     SameAccountTransferError,
+    UsernameTakenError,
+    UserNotFoundError,
 )
 from banking.money import Currency, Money, require_positive
 from banking.report import BalancesReport, ClientBalances
 from banking.statement import Statement
 from banking.transaction import Transaction, TransactionType
+from banking.user import PasswordHash, Role, User
 
 # Single source of truth for the version is pyproject.toml (bumped by release-please);
 # read it from the installed package metadata instead of repeating it here.
@@ -36,6 +42,7 @@ __all__ = [
     "AccountClosedError",
     "AccountNotFoundError",
     "AccountStatus",
+    "AuthenticationError",
     "BalancesReport",
     "Bank",
     "BankingError",
@@ -49,11 +56,18 @@ __all__ = [
     "InvalidAmountError",
     "InvalidClientNameError",
     "InvalidTransferTitleError",
+    "InvalidUsernameError",
     "Money",
+    "PasswordHash",
+    "PermissionDeniedError",
+    "Role",
     "SameAccountTransferError",
     "Statement",
     "Transaction",
     "TransactionType",
+    "User",
+    "UserNotFoundError",
+    "UsernameTakenError",
     "__version__",
     "require_positive",
 ]

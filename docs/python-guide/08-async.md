@@ -63,10 +63,10 @@ Key facts:
 ```python
 # DON'T: creates a coroutine and throws it away. Nothing happens.
 # Python warns "coroutine 'deposit' was never awaited"; mypy and ruff can catch it too.
-bank.deposit(account_id, money, performed_by=user_id)
+bank.deposit(account_id, money, actor=user)
 
 # DO
-await bank.deposit(account_id, money, performed_by=user_id)
+await bank.deposit(account_id, money, actor=user)
 ```
 
 ### `await` inside comprehensions
@@ -244,9 +244,10 @@ each account gets its lock the first time it is used. Java developers reach for
 **DON'T** let untrusted keys create entries in a registry that never shrinks. The locks are never
 removed (removing one that a waiting task still holds would be a bug), so a lock for every random
 ID an HTTP caller sends would grow memory without limit. `Bank` therefore checks that the account
-exists, in its own short unit of work, *before* it takes the lock (`_require_accounts_exist` in
-[`bank.py`](../../src/banking/bank.py)). That check-then-act is safe only because accounts are
-never deleted: "exists" can't turn false before the lock is held.
+exists, and that the caller may operate it, in its own short unit of work, *before* it takes the
+lock (`_require_accessible` in [`bank.py`](../../src/banking/bank.py)). That check-then-act is
+safe only because accounts are never deleted and their owner never changes: neither fact can
+turn false before the lock is held.
 
 **DON'T** re-acquire a lock you already hold. `asyncio.Lock` is **not reentrant** (unlike Java's
 `ReentrantLock` or `synchronized`): a task that holds an account's lock and calls another method
@@ -307,6 +308,26 @@ async with (
   here the ID is already orderable. Java's locks are reentrant, so the same-account case would
   not hang there, but moving money from an account to itself would still be a logic bug.
 
+**One lock per invariant, held by every writer.** A lock protects a *rule*, not a method.
+Usernames must be unique (CR 11): checking "is this name free?" and storing the new user is a
+read-check-write across the whole user store. Two methods write users, `create_client` (a client
+with its customer login) and `create_admin`, so **both** take the same `self._users_lock`, again
+around the whole unit of work including its commit:
+
+```python
+async def create_admin(self, username: str, password_hash: PasswordHash) -> User:
+    user = User(username=username, password_hash=password_hash, role=Role.ADMIN)
+    async with self._users_lock, self._new_uow() as uow:  # the same lock: the same invariant
+        await uow.users.add(user)                          # UsernameTakenError if taken
+    return user
+```
+
+If only `create_client` took it, an admin and a customer created at the same moment with the
+same name could both pass the check. The race test runs every pair (client + client, admin +
+client, admin + admin) through `racing_bank` and expects exactly one `UsernameTakenError`; with
+the lock removed from either method, it fails. User creation is rare, so one lock for all of
+them costs nothing. (A database would add a unique index instead.)
+
 ---
 
 ## 6. Never block the event loop
@@ -328,6 +349,32 @@ await asyncio.to_thread(heavy_or_blocking_call, arg)   # run blocking code in a 
 ```
 
 `asyncio.to_thread` (3.9+) is the escape hatch for blocking libraries you can't replace.
+
+**A real example: password hashing.** Argon2 is slow **on purpose**: hashing or verifying one
+password takes about 33 ms of CPU and 64 MiB of memory, so that guessing passwords is slow too.
+Called directly in a route, that would stall every other request for those 33 ms. So the API
+always calls it through a worker thread ([`routes/clients.py`](../../src/banking/api/routes/clients.py),
+[`api/security.py`](../../src/banking/api/security.py)):
+
+```python
+password_hash = await asyncio.to_thread(hash_password, body.password.get_secret_value())
+```
+
+While the thread hashes, the event loop keeps serving other requests. That really helps here,
+because `argon2-cffi` releases the GIL during the computation, so the thread and the loop run in
+parallel.
+
+**Arguments are evaluated before the call, on the loop.** `asyncio.to_thread(f, g())` runs
+`g()` on the event loop first, and only `f` in the thread. `authenticate` needs a cached dummy
+hash, which is expensive the first time, so it passes a small function that computes it inside
+the thread:
+
+```python
+def _verify_against_dummy(password: str) -> None:
+    verify_password(password, _dummy_hash())   # both run in the worker thread
+
+await asyncio.to_thread(_verify_against_dummy, password)
+```
 
 Debugging tip: `asyncio.run(main(), debug=True)` (or `PYTHONASYNCIODEBUG=1`) logs callbacks
 that block the loop for more than 100 ms and coroutines that were never awaited. Python 3.14
@@ -496,12 +543,16 @@ The test that proves the per-account lock works, from `tests/test_bank.py` (shor
 
 ```python
 async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
-    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+    bank: Bank,
+    racing_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    admin: User,  # the actor: may operate any account
 ) -> None:
     async with asyncio.timeout(1):
         results = await asyncio.gather(
             *(
-                racing_bank.withdraw(opened_account.id, usd("20.00"), performed_by=SYSTEM_USER_ID)
+                racing_bank.withdraw(opened_account.id, usd("20.00"), actor=admin)
                 for _ in range(10)
             ),
             return_exceptions=True,
@@ -511,7 +562,7 @@ async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
         Transaction: 5,
         InsufficientFundsError: 5,
     }
-    assert (await bank.get_account(opened_account.id)).balance == usd("0.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("0.00")
 ```
 
 `usd("100.00")` is a small test helper for `Money(Decimal("100.00"), Currency.USD)`.
@@ -562,6 +613,7 @@ async def test_concurrent_opposite_transfers_do_not_deadlock(
     racing_bank: Bank,
     opened_account: Account,
     opened_other_account: Account,
+    admin: User,
 ) -> None:
     pairs = (
         (opened_account.id, opened_other_account.id),
@@ -572,14 +624,14 @@ async def test_concurrent_opposite_transfers_do_not_deadlock(
     async with asyncio.timeout(1):
         await asyncio.gather(
             *(
-                racing_bank.transfer(source, target, usd("1.00"), performed_by=SYSTEM_USER_ID)
+                racing_bank.transfer(source, target, usd("1.00"), actor=admin)
                 for _ in range(50)
                 for source, target in pairs
             )
         )
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(opened_other_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
 ```
 
 `asyncio.timeout(1)` turns a deadlock into a failing test (`TimeoutError`) instead of a frozen

@@ -54,10 +54,12 @@ schemas in [`src/banking/api/schemas/clients.py`](../../src/banking/api/schemas/
 ```python
 # schemas/clients.py
 class ClientCreate(BaseModel):                       # request body schema
-    """Request body of POST /clients."""
+    """Request body of POST /clients: the client and its customer login."""
 
-    model_config = ConfigDict(extra="forbid")        # unknown fields are a 422
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)  # unknown fields: 422
     name: str = Field(description=_NAME_DESCRIPTION, examples=["Ann Smith"])
+    username: str = Field(description=..., examples=["ann.smith"])        # rules live in User
+    password: Password = Field(description="The initial password: 15 to 128 characters.")
 
 
 class ClientOut(BaseModel):                          # response schema
@@ -73,16 +75,30 @@ class ClientOut(BaseModel):                          # response schema
 
 
 # routes/clients.py
-router = APIRouter(prefix="/clients", tags=["clients"])
+router = APIRouter(
+    prefix="/clients",
+    tags=["clients"],
+    dependencies=[Depends(require_admin)],           # admins only: section 8
+    responses=problem_responses(ErrorCode.NOT_AUTHENTICATED, ErrorCode.FORBIDDEN),
+)
 
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
-    responses=problem_responses(ErrorCode.INVALID_CLIENT_NAME, ErrorCode.VALIDATION_ERROR),
+    responses=problem_responses(
+        ErrorCode.INVALID_CLIENT_NAME,
+        ErrorCode.INVALID_USERNAME,
+        ErrorCode.USERNAME_TAKEN,
+        ErrorCode.VALIDATION_ERROR,
+    ),
 )
 async def create_client(body: ClientCreate, bank: BankDep) -> ClientOut:
-    """Register a new client."""
-    return ClientOut.from_domain(await bank.create_client(body.name))
+    """Register a new client together with its customer login (username and password)."""
+    password_hash = await asyncio.to_thread(hash_password, body.password.get_secret_value())
+    client = await bank.create_client(
+        body.name, username=body.username, password_hash=password_hash
+    )
+    return ClientOut.from_domain(client)
 
 
 @router.get(
@@ -234,17 +250,24 @@ signatures readable.
 
 ## 5. Startup and shutdown: lifespan
 
-Shared objects (the `Bank`, later perhaps a database connection) are created once when the app
-starts. From [`src/banking/api/main.py`](../../src/banking/api/main.py):
+Shared objects (the settings, the `Bank`, later perhaps a database connection) are created once
+when the app starts. From [`src/banking/api/main.py`](../../src/banking/api/main.py)
+(`API_PREFIX` comes from [`api/paths.py`](../../src/banking/api/paths.py)):
 
 ```python
-API_PREFIX: Final = "/api/v1"
+from banking.api.paths import API_PREFIX   # "/api/v1"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Create the app's one storage and one Bank at startup (the composition root)."""
+    """Build everything the app needs at startup (the composition root)."""
+    settings = Settings()  # type: ignore[call-arg]  # fields come from the environment (section 8)
     storage = InMemoryStorage()
-    app.state.bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))  # clock: utc_now
+    bank = Bank(new_uow=lambda: InMemoryUnitOfWork(storage))  # clock: utc_now
+    admin_hash = await asyncio.to_thread(hash_password, settings.admin_password.get_secret_value())
+    await bank.create_admin(settings.admin_username, admin_hash)
+    await asyncio.to_thread(warm_up)  # the dummy hash, so unknown-user logins aren't faster
+    app.state.settings = settings
+    app.state.bank = bank
     yield
     # Shutdown: nothing to close for in-memory storage.
 
@@ -256,8 +279,10 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         responses=problem_responses(ErrorCode.INTERNAL_ERROR),  # every operation may 500
     )
+    app.include_router(auth.router, prefix=API_PREFIX)
+    app.include_router(me.router, prefix=API_PREFIX)
     app.include_router(clients.router, prefix=API_PREFIX)
-    app.include_router(accounts.router, prefix=API_PREFIX)
+    ...                                          # accounts, transfers, admin
     register_exception_handlers(app)
     use_problem_media_type(app.openapi())  # section 6
     return app
@@ -268,7 +293,8 @@ app = create_app()  # for `fastapi dev src/banking/api/main.py`; tests never use
 In Spring terms, `create_app()` is the `@Configuration`, the lifespan is `@PostConstruct` /
 `@PreDestroy`, and `Depends(get_bank)` is constructor injection, without a container. The
 module-level `app` exists only because `fastapi dev` needs a variable to import; building it does
-no I/O, and the `Bank` only exists once the server runs the lifespan.
+no I/O and reads no environment variable: the settings and the `Bank` only exist once the server
+runs the lifespan.
 
 **Newer option: lifespan dependencies.** Recent FastAPI versions can run a dependency once at
 startup, `Depends(get_bank, scope="lifespan")`, with no `Request` and no `app.state`
@@ -362,29 +388,44 @@ fixture, so API tests get the same fixed clock and fresh storage as the service 
 
 ```python
 @pytest.fixture
-def app(bank: Bank) -> FastAPI:
+def app(bank: Bank, settings: Settings) -> FastAPI:
     """A fresh app whose routes use the test's ``bank`` (fixed clock, empty storage)."""
     app = create_app()
     app.dependency_overrides[get_bank] = lambda: bank
+    app.dependency_overrides[get_settings] = lambda: settings
     return app
 
 
-@pytest.fixture
-async def api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+def http_client(app: FastAPI, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
     """An HTTP client that calls ``app`` in-process (no server, no network, no lifespan)."""
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    return httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers)
+
+
+@pytest.fixture
+async def api(app: FastAPI, admin: User, settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client logged in as the **admin**, who may call every endpoint."""
+    async with http_client(app, bearer(admin, settings)) as client:
         yield client
 ```
+
+Since CR 11 every endpoint except the login needs a token, so there are three clients that
+differ only in who they are: **`api`** (the admin, used by most tests: they test what an
+endpoint does, not who may call it), **`customer_api`** (Ann Smith, the owner of
+`opened_account`) and **`anonymous_api`** (no token). `bearer(user, settings)` in
+`tests/helpers.py` *mints* a token with `create_access_token` instead of logging in, so no test
+pays for an Argon2 verify unless it tests the login itself. See
+[page 7, section 10](07-testing.md#api-tests).
 
 They live in the root `tests/conftest.py`, not `tests/api/conftest.py`: the test folders have no
 `__init__.py`, so mypy would see two top-level modules named `conftest` and stop.
 
-From [`tests/api/test_api_clients.py`](../../tests/api/test_api_clients.py):
+From [`tests/api/test_api_clients.py`](../../tests/api/test_api_clients.py), where
+`client_body()` is a valid body with a name, a username and a password:
 
 ```python
 async def test_create_client_returns_201_with_the_client(api: httpx.AsyncClient) -> None:
-    response = await api.post("/api/v1/clients", json={"name": "  Ann Smith "})
+    response = await api.post("/api/v1/clients", json=client_body(name="  Ann Smith "))
 
     assert response.status_code == 201
     body = response.json()
@@ -395,20 +436,21 @@ async def test_create_client_returns_201_with_the_client(api: httpx.AsyncClient)
 async def test_create_client_with_blank_name_returns_422_invalid_client_name(
     api: httpx.AsyncClient,
 ) -> None:
-    response = await api.post("/api/v1/clients", json={"name": "   "})
+    response = await api.post("/api/v1/clients", json=client_body(name="   "))
 
     assert_problem(response, status=422, code="invalid_client_name")
 ```
 
 `assert_problem` (in [`tests/helpers.py`](../../tests/helpers.py)) checks the whole problem
 contract in one line: status, `application/problem+json`, `type`, `title`, `detail` and `code`.
-Arrange through `bank` when that's shorter (`client = await bank.create_client("Ann Smith")`),
+Arrange through `bank` when that's shorter (`client = await add_client(bank, "Ann Smith")`),
 then act and assert through HTTP. Spell URLs out in full (`/api/v1/...`), so every test also
 checks the prefix.
 
 Note: `ASGITransport` doesn't run the `lifespan`, which is why the test injects its own `Bank`
-through `dependency_overrides`. That's also what keeps tests isolated from each other. The one
-test that checks the real lifespan runs it by hand, `async with app.router.lifespan_context(app):`
+through `dependency_overrides`. That's also what keeps tests isolated from each other. The
+tests that check the real lifespan run it by hand, `async with app.router.lifespan_context(app):`,
+after setting the `BANKING_*` variables with `monkeypatch.setenv`
 ([`tests/api/test_api_dependencies.py`](../../tests/api/test_api_dependencies.py)).
 
 **Testing a 500.** By default `ASGITransport` re-raises the app's exception into the test, so a
@@ -422,15 +464,211 @@ tests. One API test per rule's error mapping is enough.
 
 ---
 
-## 8. Running the app
+## 8. Authentication and authorization
+
+CR 11 adds logins and roles. Two words that are easy to mix up:
+
+- **Authentication** answers "who are you?". Only the HTTP layer sees a token, so it lives at
+  the edge: a dependency turns the `Authorization` header into a `User`, or answers **401**.
+- **Authorization** answers "may you do this?". Here it comes in two kinds. A **role** check
+  depends only on the endpoint ("`/clients` is for admins", **403** otherwise). An **ownership**
+  check depends on the data ("is this account yours?"), so it lives where the account is loaded:
+  in `Bank`.
+
+### The OAuth2 password flow
+
+The client sends a **form** (not JSON, because OAuth2 says so) with `username` and `password`
+to `POST /api/v1/auth/token`, and gets back a token:
+
+```python
+# routes/auth.py
+@router.post("/token", responses=problem_responses(ErrorCode.NOT_AUTHENTICATED, ErrorCode.VALIDATION_ERROR))
+async def log_in(
+    form: Annotated[OAuth2PasswordRequestForm, Depends()],   # Depends(): FastAPI builds the form
+    bank: BankDep,
+    settings: SettingsDep,
+    response: Response,
+) -> TokenOut:
+    user = await authenticate(bank, form.username, form.password)
+    token = create_access_token(user.id, secret_key=..., lifetime=..., now=utc_now())
+    response.headers["Cache-Control"] = "no-store"           # RFC 6749 §5.1
+    return TokenOut(access_token=token, expires_in=...)
+```
+
+Every later request sends `Authorization: Bearer <token>`. In
+[`api/security.py`](../../src/banking/api/security.py), `authenticate` verifies the password
+with Argon2id (pwdlib) in a worker thread ([page 8, section 6](08-async.md#6-never-block-the-event-loop)).
+An unknown username, a wrong password and an inactive user all give the same 401, and an
+unknown username is still verified against a dummy hash, so not even the response time tells
+an attacker which usernames exist.
+
+### JWT: what is in the token, and the pinned algorithm
+
+A JWT is three base64url parts, `header.claims.signature`. Ours is signed with HS256 (an HMAC
+with the server's secret key) and holds only `sub` (the user ID, as a string), `iat` and `exp`:
+
+```python
+jwt.decode(token, secret_key, algorithms=[ALGORITHM], options={"require": ["exp", "iat", "sub"]})
+```
+
+- **`algorithms=` is pinned, never read from the token.** The header says which algorithm
+  signed it, and an attacker writes the header. A token with `"alg": "none"` (no signature) or
+  signed with a different algorithm is rejected because the list says `["HS256"]`. The tests
+  try both.
+- **No role in the token.** The user is loaded on every request, so a deactivated or demoted
+  user loses access at once, not 30 minutes later.
+- The claims are **signed, not encrypted**: anyone can read them, so nothing secret goes in.
+
+### Dependencies for the current user and the role
+
+From [`api/dependencies.py`](../../src/banking/api/dependencies.py):
+
+```python
+oauth2_scheme: Final = OAuth2PasswordBearer(tokenUrl=TOKEN_URL, auto_error=False)
+
+async def get_current_user(
+    token: Annotated[str | None, Depends(oauth2_scheme)], bank: BankDep, settings: SettingsDep
+) -> User:
+    if not token:
+        raise AuthenticationError(NOT_AUTHENTICATED)          # -> 401 not_authenticated
+    user_id = decode_access_token(token, secret_key=settings.jwt_secret_key.get_secret_value())
+    ...                                                        # load the user; inactive -> 401
+
+type CurrentUserDep = Annotated[User, Depends(get_current_user)]
+
+async def require_admin(user: CurrentUserDep) -> User:
+    if user.role is not Role.ADMIN:
+        raise PermissionDeniedError()                          # -> 403 forbidden
+    return user
+
+type AdminDep = Annotated[User, Depends(require_admin)]
+```
+
+- **`auto_error=False`.** By default `OAuth2PasswordBearer` raises its own `HTTPException(401)`
+  for a missing header, which our handler would report as `http_error`. With `False` it
+  returns `None`, and we raise `AuthenticationError`, so every 401 is `not_authenticated` from
+  one table (with a `WWW-Authenticate: Bearer` header). The scheme still shows in OpenAPI, which
+  gives `/docs` its **Authorize** button.
+- **Dependencies of dependencies.** `require_admin` depends on `get_current_user`, which
+  depends on the token, the `Bank` and the settings. FastAPI resolves the chain and **caches
+  each dependency per request**, so a route that has both the router's `require_admin` and an
+  `admin: AdminDep` parameter runs it once.
+- **`async def` for a dependency that awaits nothing** (`require_admin`): FastAPI runs a plain
+  `def` dependency in a worker thread, a thread hop for one comparison.
+
+A route asks for the user like for any other dependency:
+
+```python
+@router.post("/{account_id}/deposits", ...)
+async def deposit(account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep) -> TransactionOut:
+    money = Money.parse(body.amount, body.currency)
+    return TransactionOut.from_domain(await bank.deposit(account_id, money, actor=user))
+```
+
+### Role checks on the router
+
+```python
+router = APIRouter(prefix="/clients", tags=["clients"], dependencies=[Depends(require_admin)])
+```
+
+`dependencies=` on the router runs `require_admin` for **every** route of the router, including
+routes a later CR adds, so a new admin route can't forget the check. In Spring Security terms,
+it is `requestMatchers("/clients/**").hasRole("ADMIN")`.
+
+### Ownership: "not yours" is "not found"
+
+A customer may use only their own accounts. Another customer's account gives **404
+`account_not_found`, exactly like an unknown ID**, so account IDs can't be probed. That check is
+in `Bank`, in one function that every account lookup uses:
+
+```python
+def _require_access(actor: User, account: Account) -> None:
+    if not actor.can_operate(account):
+        raise AccountNotFoundError(account.id)   # the same exception and message as "unknown"
+```
+
+`Bank` already loads the account, so the check costs nothing extra, it is tested without HTTP,
+and "not yours" and "not found" can't drift apart. An API dependency that loaded the account
+first would duplicate the lookup and leave `Bank` callable without any check.
+
+### Dependencies run before the body is validated
+
+FastAPI resolves dependencies **before** it validates the path, query and body. So an anonymous
+`POST /clients` with an invalid body is a 401, and a customer's is a 403, never a 422: the
+schema of an admin endpoint is not reported to someone who may not call it. Spring's security
+filter chain runs before `@Valid` for the same effect. (Only a body that isn't JSON at all is
+rejected first.) This is current FastAPI behaviour rather than a documented promise, so a test
+pins it.
+
+### Settings from the environment
+
+The JWT key and the first admin's password are secrets: they come from environment variables,
+never from the code. [`api/settings.py`](../../src/banking/api/settings.py) uses
+**pydantic-settings** (Spring's `@ConfigurationProperties`):
+
+```python
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="BANKING_", env_file=".env", extra="ignore", frozen=True,
+        hide_input_in_errors=True,
+    )
+
+    jwt_secret_key: SecretStr                  # BANKING_JWT_SECRET_KEY, required
+    admin_username: str = "admin"              # BANKING_ADMIN_USERNAME, checked below
+    admin_password: Password                   # BANKING_ADMIN_PASSWORD, required
+    access_token_minutes: int = Field(default=30, ge=1, le=1440)
+
+    @field_validator("admin_username")
+    @classmethod
+    def check_admin_username(cls, value: str) -> str:
+        try:
+            return normalize_username(value)     # the domain's rule, from banking.user
+        except InvalidUsernameError as error:
+            raise ValueError(error.reason) from None   # pydantic: a field error
+```
+
+- **One rule, checked at the edge.** `check_admin_username` reuses the domain's
+  `normalize_username` rather than repeating the pattern, and turns its error into a
+  `ValueError`, which pydantic reports as an error on `admin_username`. Without it a bad name
+  would still stop the server, but later and as an `InvalidUsernameError` from `create_admin`
+  that names no variable.
+- **Read in the lifespan, never at import**, so importing the app needs no secrets, and a
+  missing one stops the server at startup (fail fast).
+- **`SecretStr`** shows `'**********'` in `repr` and `str`, so a logged `Settings` (or a logged
+  `ClientCreate` with its `password`) leaks nothing. `.get_secret_value()` is the one explicit
+  way to read it.
+- **`hide_input_in_errors` vs the `FieldError` allow-list.** `hide_input_in_errors=True` only
+  changes the *text* of a `ValidationError` (what a traceback prints); `exc.errors()` still
+  holds the input. What keeps a rejected password out of an HTTP response is `errors.py`,
+  which copies only `loc`, `msg` and `type` into each `FieldError` (section 6).
+- **One `# type: ignore[call-arg]`.** mypy sees `Settings()` without its required fields; it
+  can't know pydantic-settings fills them from the environment. The pydantic mypy plugin would
+  know, but it also loosens the constructor checks of every schema (`init_typed = false` by
+  default), so one justified ignore is the smaller change.
+- **Tests pass every field** to `Settings(...)`: init arguments win over the environment and
+  `.env`, so the test settings can't be changed by the developer's machine. The tests that do
+  read the environment start from a `clean_environment` fixture
+  ([page 7, section 10](07-testing.md#api-tests)).
+
+How to set the variables locally: [development.md](../project/development.md#configuration).
+
+**DO** check roles with router-level dependencies and ownership where the data is loaded.
+**DO** pin the JWT algorithms when decoding, and keep secrets in `SecretStr` settings.
+**DON'T** put the role (or anything secret) in the token, or raise `HTTPException(401)` in routes.
+
+---
+
+## 9. Running the app
 
 ```bash
 fastapi dev src/banking/api/main.py     # development: auto-reload
 fastapi run src/banking/api/main.py     # production-style
 ```
 
+Both need the `BANKING_*` variables ([development.md](../project/development.md#configuration)).
 Then open <http://127.0.0.1:8000/docs> for interactive Swagger documentation generated from
-your type hints. (`fastapi` is the CLI from the `fastapi[standard]` extra; it runs Uvicorn.)
+your type hints, and log in with **Authorize**. (`fastapi` is the CLI from the
+`fastapi[standard]` extra; it runs Uvicorn.)
 
 ---
 
@@ -446,6 +684,9 @@ your type hints. (`fastapi` is the CLI from the `fastapi[standard]` extra; it ru
 - [ ] Request schemas forbid extra fields and don't repeat domain rules.
 - [ ] Services come from `Depends`, never from import-time globals.
 - [ ] API tests use `httpx.AsyncClient` + `ASGITransport` with overridden dependencies.
+- [ ] Every route except the login needs a token (`CurrentUserDep`, or the router's
+      `require_admin`); ownership is checked in `Bank`, never only in a route.
+- [ ] Secrets come from `Settings` (`SecretStr`), never from code or committed files.
 
 ## Further reading
 
@@ -454,6 +695,9 @@ your type hints. (`fastapi` is the CLI from the `fastapi[standard]` extra; it ru
 - [FastAPI: Lifespan events](https://fastapi.tiangolo.com/advanced/events/)
 - [FastAPI: Async tests](https://fastapi.tiangolo.com/advanced/async-tests/)
 - [FastAPI: Testing dependencies with overrides](https://fastapi.tiangolo.com/advanced/testing-dependencies/)
+- [FastAPI: OAuth2 with password (and hashing), Bearer with JWT tokens](https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/)
+- [FastAPI: Settings and environment variables](https://fastapi.tiangolo.com/advanced/settings/)
+- [PyJWT documentation](https://pyjwt.readthedocs.io/en/stable/)
 - [Pydantic documentation](https://docs.pydantic.dev/latest/)
 
 ---

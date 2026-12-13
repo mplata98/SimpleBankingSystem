@@ -84,7 +84,7 @@ def test_deposit_increases_balance() -> None:
 
     # Act
     account.deposit(
-        Money(Decimal("50.00"), Currency.USD), client=client, performed_by=SYSTEM_USER_ID
+        Money(Decimal("50.00"), Currency.USD), client=client, performed_by=TEST_USER_ID
     )
 
     # Assert
@@ -109,8 +109,7 @@ A fixture is a function that provides a ready-made object. pytest injects it by 
 import pytest
 
 from banking import Account, Client, Currency
-from banking.transaction import SYSTEM_USER_ID
-from helpers import fixed_clock, usd
+from helpers import TEST_USER_ID, fixed_clock, usd
 
 @pytest.fixture
 def client() -> Client:
@@ -120,19 +119,21 @@ def client() -> Client:
 def account(client: Client) -> Account:
     """An open USD account of ``client`` holding 100.00 USD (not stored anywhere yet)."""
     account, _ = Account.open(
-        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     return account
 
 # tests/test_account.py
 def test_deposit_increases_balance(account: Account, client: Client) -> None:
-    account.deposit(usd("50.25"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+    account.deposit(usd("50.25"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     assert account.balance == usd("150.25")
 ```
 
 `Account.open` returns the account and its opening transaction as a tuple; the fixture unpacks
-it and names the unused part `_`, which reads better than indexing with `[0]`.
+it and names the unused part `_`, which reads better than indexing with `[0]`. `TEST_USER_ID`
+(in `tests/helpers.py`) is *some* user's ID, for domain tests that record `performed_by` but
+need no `User`.
 
 The `account` fixture asks for the `client` fixture by naming it as a parameter, and the test gets
 the **same** `client` object, so it can pass the account's owner to `deposit`.
@@ -153,7 +154,7 @@ def bank(new_uow: UnitOfWorkFactory) -> Bank:
 
 # tests/test_bank.py  (async service: async test, see section 10)
 async def test_get_client_returns_created_client(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")  # helpers.py: the client plus a test login
 
     loaded = await bank.get_client(client.id)
 
@@ -187,11 +188,11 @@ def test_withdraw_more_than_balance_raises_insufficient_funds(
         InsufficientFundsError,
         match=re.escape("Insufficient funds: requested 100.01 USD, balance is 100.00 USD"),
     ):
-        account.withdraw(usd("100.01"), client=client, performed_by=SYSTEM_USER_ID)
+        account.withdraw(usd("100.01"), client=client, performed_by=TEST_USER_ID)
 
 def test_failed_withdrawal_leaves_balance_unchanged(account: Account, client: Client) -> None:
     with pytest.raises(InsufficientFundsError):
-        account.withdraw(usd("500.00"), client=client, performed_by=SYSTEM_USER_ID)
+        account.withdraw(usd("500.00"), client=client, performed_by=TEST_USER_ID)
 
     assert account.balance == usd("100.00")
 ```
@@ -238,7 +239,7 @@ def test_deposit_non_positive_amount_raises_invalid_amount(
     account: Account, client: Client, amount: str
 ) -> None:
     with pytest.raises(InvalidAmountError, match=re.escape("must be positive")):
-        account.deposit(usd(amount), client=client, performed_by=SYSTEM_USER_ID)
+        account.deposit(usd(amount), client=client, performed_by=TEST_USER_ID)
 ```
 
 You can also parametrize over **functions**. `tests/test_account.py` runs each validation test
@@ -255,7 +256,7 @@ def test_operation_on_closed_account_raises_account_closed(
     account.status = AccountStatus.CLOSED
 
     with pytest.raises(AccountClosedError):
-        operation(account, usd("10.00"), client=client, performed_by=SYSTEM_USER_ID)
+        operation(account, usd("10.00"), client=client, performed_by=TEST_USER_ID)
 ```
 
 **DO** parametrize when several inputs should produce the same kind of outcome.
@@ -302,7 +303,7 @@ def fixed_clock() -> datetime:
 # tests/test_account.py
 def test_deposit_returns_deposit_transaction(account: Account, client: Client) -> None:
     tx = account.deposit(
-        usd("50.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("50.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
 
     assert tx.timestamp == FIXED_TIME
@@ -338,14 +339,16 @@ assert tx.timestamp == datetime.now(UTC)
 
 # DO: check the property you actually care about
 before = datetime.now(UTC)
-tx = account.deposit(usd("1.00"), client=client, performed_by=SYSTEM_USER_ID)
+tx = account.deposit(usd("1.00"), client=client, performed_by=TEST_USER_ID)
 after = datetime.now(UTC)
 assert before <= tx.timestamp <= after
 assert tx.timestamp.tzinfo is UTC
 ```
 
 When patching is truly unavoidable, use pytest's built-in `monkeypatch` fixture rather than
-`unittest.mock.patch` decorators.
+`unittest.mock.patch` decorators. This repo uses it only where the thing under test *is* the
+environment: `monkeypatch.setenv` / `delenv` for the `BANKING_*` settings, and
+`monkeypatch.chdir` (section 10).
 
 For files, use the built-in `tmp_path` fixture, which gives each test a fresh temporary folder.
 
@@ -359,6 +362,28 @@ For files, use the built-in `tmp_path` fixture, which gives each test a fresh te
   recorded transactions).
 - Boundaries: zero, negative, exactly the balance, one cent over the balance.
 - `__str__` / `__repr__` output where the format matters to users.
+
+**Testing a cached function without patching.** `functools.cache` gives the function a
+`cache_info()` (hits, misses, current size) and a `cache_clear()`. The security tests use them
+to prove that a login with an unknown username still spends a password verify on the dummy
+hash, a property no response shows (the time it takes is too noisy to assert):
+
+```python
+async def test_authenticate_unknown_username_verifies_against_the_dummy_hash(bank: Bank) -> None:
+    before = _dummy_hash.cache_info()
+
+    with pytest.raises(AuthenticationError):
+        await authenticate(bank, "nobody", TEST_PASSWORD)
+
+    after = _dummy_hash.cache_info()
+    assert after.hits + after.misses == before.hits + before.misses + 1
+```
+
+Counting hits *plus* misses makes the test independent of whether an earlier test already
+filled the cache. When a test needs the cache empty (to prove that startup fills it), it calls
+`_dummy_hash.cache_clear()` first: the cache is shared by the whole test run, so without the
+clear the test would pass whatever the code does. Importing a private name (`_dummy_hash`) is a
+deliberate exception here: it pins a security property.
 
 **DON'T** test:
 - Private details (`_balance`, `_next_id`). If you need to, the public API is missing something.
@@ -390,7 +415,7 @@ in auto mode, so async tests and fixtures are written like normal ones, just wit
 ```python
 # tests/test_bank.py
 async def test_create_client_returns_active_client_with_given_name(bank: Bank) -> None:
-    client = await bank.create_client("  Ann Smith ")
+    client = await add_client(bank, "  Ann Smith ")   # helpers: a client plus a test login
 
     assert client.name == "Ann Smith"
     assert client.status is ClientStatus.ACTIVE
@@ -410,20 +435,60 @@ type.
 ### API tests
 
 HTTP endpoints are tested in-process with `httpx.AsyncClient` and `ASGITransport`, with the
-`Bank` dependency overridden per test. The full pattern is in
+`Bank` and `Settings` dependencies overridden per test. The full pattern is in
 [page 9, section 7](09-fastapi.md#7-testing-the-api). Keep API tests about the HTTP contract
 (status codes, bodies, validation, error mapping); business rules are tested one layer down.
 
+**Who is calling.** Since CR 11 every endpoint except the login needs a token, so there are three
+client fixtures:
+
+| Fixture | Logged in as | Used for |
+| --- | --- | --- |
+| `api` | the admin (may call everything) | most tests: what an endpoint does |
+| `customer_api` | Ann Smith, owner of `opened_account` | ownership: "not yours" is a 404, own accounts work |
+| `anonymous_api` | nobody | 401s, and the login itself |
+
+**Mint tokens, don't log in.** `bearer(user, settings)` in `tests/helpers.py` builds the
+`Authorization` header with `create_access_token`, so only the login tests pay for an Argon2
+verify. Every stored test user has the same real hash, `TEST_PASSWORD_HASH`, computed once when
+`helpers.py` is imported, so any of them *can* log in with `TEST_PASSWORD`. A fake hash would make
+`verify_password` raise, and a test that logged in would get a 500 that looks like a bug.
+
+**Settings and the environment.** The `settings` fixture passes every field to `Settings(...)`;
+init arguments win over environment variables and `.env`, so no developer machine can change
+it. The tests that *do* read the environment (the settings tests and the lifespan tests) start
+from the `clean_environment` fixture in `tests/conftest.py`:
+
+```python
+@pytest.fixture
+def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No exported BANKING_* variable and no developer .env may change the test."""
+    for name in list(os.environ):
+        if name.upper().startswith("BANKING_"):  # pydantic-settings matches case-insensitively
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)  # env_file=".env" is relative to the working directory
+```
+
+and then set what they need with `monkeypatch.setenv("BANKING_JWT_SECRET_KEY", TEST_SECRET_KEY)`.
+`monkeypatch` undoes every change after the test. The fixture is not `autouse`: only these
+tests need it, and naming it shows why. (A fixture that needs another to run first, like
+`required_environment` in `tests/api/test_api_settings.py`, takes it as a parameter: the order
+of `usefixtures` marks is not something to rely on.)
+
 ```
 tests/
-├── conftest.py               # all shared fixtures, including the API's `app` and `api`
-├── helpers.py                # plain helpers, including assert_problem() for error responses
+├── conftest.py               # all shared fixtures, including `app`, `api`, `customer_api`, ...
+├── helpers.py                # plain helpers: assert_problem(), add_client(), bearer(), TEST_*
 ├── test_client.py            # sync domain tests
 ├── test_bank.py              # async service tests
 └── api/                      # HTTP tests via httpx.AsyncClient
-    ├── test_api_main.py          # lifespan, route table, OpenAPI document
-    ├── test_api_dependencies.py  # get_bank with the real lifespan
+    ├── test_api_main.py          # lifespan, route table, OpenAPI document, 401/403 tables
+    ├── test_api_dependencies.py  # current user, roles, bad tokens; the real lifespan
+    ├── test_api_settings.py      # Settings from BANKING_* variables
+    ├── test_api_security.py      # hashing, tokens, authenticate()
     ├── test_api_errors.py        # error mapping, problem responses, documented codes
+    ├── test_api_auth.py          # /auth/token login    (src/banking/api/routes/auth.py)
+    ├── test_api_me.py            # /me endpoints        (src/banking/api/routes/me.py)
     ├── test_api_clients.py       # /clients endpoints   (src/banking/api/routes/clients.py)
     ├── test_api_accounts.py      # /accounts endpoints  (src/banking/api/routes/accounts.py)
     ├── test_api_transfers.py     # /transfers endpoint  (src/banking/api/routes/transfers.py)

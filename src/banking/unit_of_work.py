@@ -10,7 +10,12 @@ from collections.abc import Callable
 from types import TracebackType
 from typing import Protocol, Self
 
-from banking.repositories import AccountRepository, ClientRepository, TransactionRepository
+from banking.repositories import (
+    AccountRepository,
+    ClientRepository,
+    TransactionRepository,
+    UserRepository,
+)
 
 
 class UnitOfWork(Protocol):
@@ -33,6 +38,11 @@ class UnitOfWork(Protocol):
     @property
     def transactions(self) -> TransactionRepository:
         """The ledger, as seen by this unit of work (its staged entries included)."""
+        ...
+
+    @property
+    def users(self) -> UserRepository:
+        """The user logins, as seen by this unit of work (its staged changes included)."""
         ...
 
     async def __aenter__(self) -> Self:

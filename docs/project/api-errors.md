@@ -43,6 +43,57 @@ type is on this page, under a heading that is the code itself (the `### code` he
 the URL wrong" (`route_not_found`) or "that account doesn't exist" (`account_not_found`); the
 `code` tells them apart.
 
+## In which order a request is checked
+
+When a request has more than one problem, the first check that fails decides the answer:
+
+1. A body that isn't valid JSON: `422 validation_error`, even without a token.
+2. The bearer token (`401 not_authenticated`), then the role (`403 forbidden`).
+3. Path, query and body validation (`422 validation_error`).
+4. The amount text (`422 invalid_amount`).
+5. The business rules, in the order each endpoint documents (for example "unknown account" before
+   "wrong currency").
+
+So an anonymous `POST /api/v1/clients` with an invalid body is a 401, and a customer's is a 403:
+the schema of an admin endpoint is not reported to people who may not call it.
+
+## 401 Unauthorized
+
+**Standard meaning:** the request needs to say who is calling, and it didn't, or the server
+couldn't believe it. Despite the standard name, this is about *authentication* (who you are),
+not permission (that is 403).
+
+### `not_authenticated`
+
+Who you are could not be established. Every endpoint except the login needs
+`Authorization: Bearer <token>`, with a token from `POST /api/v1/auth/token`. The response
+carries the header `WWW-Authenticate: Bearer`. The `detail` says which case it was:
+
+| `detail` | When |
+| --- | --- |
+| `Not authenticated` | No `Authorization: Bearer` header. |
+| `Could not validate credentials` | A malformed token, a wrong signature, a missing claim, or a user that doesn't exist or is no longer active. |
+| `Token has expired` | The token is older than its lifetime (30 minutes by default). Log in again. |
+| `Incorrect username or password` | A failed login: an unknown username, a wrong password or an inactive user all give this same answer, so the API never reveals which usernames exist. |
+
+- **Returned by:** every endpoint except `POST /api/v1/auth/token` (missing or bad token), and
+  `POST /api/v1/auth/token` itself (wrong credentials).
+- **Example `detail`:** `Could not validate credentials`
+
+## 403 Forbidden
+
+**Standard meaning:** the server knows who you are, but you may not do this.
+
+### `forbidden`
+
+The endpoint is for admins, and you are logged in as a customer. Customers may use `/me`,
+`/accounts/...` (their own accounts) and `/transfers` (from their own accounts).
+
+- **Returned by:** `POST /api/v1/clients`, `GET /api/v1/clients`,
+  `GET /api/v1/clients/{client_id}`, `PATCH /api/v1/clients/{client_id}`,
+  `POST /api/v1/clients/{client_id}/accounts`, `GET /api/v1/admin/balances`.
+- **Example `detail`:** `This action requires the ADMIN role`
+
 ## 404 Not Found
 
 **Standard meaning:** the server has nothing at the address you asked for, or the thing the
@@ -66,8 +117,9 @@ The URL is right, but no client has that ID.
 
 ### `account_not_found`
 
-The URL is right, but no account has that ID. (From CR 11, an account that exists but isn't
-yours gives the same answer, so the API never reveals which IDs exist.)
+The URL is right, but no account has that ID, or (for a customer) the account belongs to
+another client. Both get exactly the same answer, so the API never reveals which IDs exist. An
+admin may use any account.
 
 - **Returned by:** `GET /api/v1/accounts/{account_id}`,
   `POST /api/v1/accounts/{account_id}/deposits`, `POST /api/v1/accounts/{account_id}/withdrawals`,
@@ -111,6 +163,20 @@ The operation needs an open account, and this one is closed.
   receiver). Accounts can be closed from CR 14.
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f is closed`
 
+A transfer's receiver may be another client's account. That this receiver exists, is closed or
+(below) has another currency is told to the sender on purpose, as real banks do: otherwise the
+sender couldn't tell why the transfer failed. It is only told to someone who already knows the
+account's random ID. The sender's own account, statements and account reads never reveal
+anything about another client's account.
+
+### `username_taken`
+
+Another user already has this username. Usernames are compared without regard to case, so
+`Ann.Smith` and `ann.smith` are the same. The username is not repeated in the message.
+
+- **Returned by:** `POST /api/v1/clients` (nothing is stored: neither the client nor its login).
+- **Example `detail`:** `Username is already taken`
+
 ## 422 Unprocessable Content
 
 **Standard meaning:** the request reached a real endpoint, but its content can't be accepted
@@ -143,7 +209,9 @@ This is the only problem with an `errors` list. Each entry has:
 - `msg`: what is wrong, in English, for example `Field required`;
 - `type`: Pydantic's error type, for example `missing` or `string_pattern_mismatch`.
 
-The value you sent is never copied into `errors` (names are personal data). Some messages quote a
+The value you sent is never copied into `errors` (names and passwords must not be echoed). For
+example, a password shorter than 15 characters gives an entry at `["body", "password"]` that says
+it must be 15 to 128 characters, without the password. Some messages quote a
 single character of it, though; for example, a malformed UUID gives
 ``Input should be a valid UUID, invalid character: found `n` at 0`` for the ID `not-a-uuid`.
 
@@ -170,6 +238,18 @@ The amount is in a different currency than the account. There are no exchange ra
 - **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
   `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers`.
 - **Example `detail`:** `Currency mismatch: cannot combine USD with EUR`
+
+For a transfer to another client's account, this reveals the receiver's currency (see the note
+under [`account_closed`](#account_closed)).
+
+### `invalid_username`
+
+The username breaks the rules: 3 to 32 characters, only ASCII letters, digits, `.`, `_` and `-`,
+and starting with a letter or digit. It is stored in lower case. The username itself is not
+repeated in the message.
+
+- **Returned by:** `POST /api/v1/clients`.
+- **Example `detail`:** `Invalid username: must be 3 to 32 characters: ASCII letters, digits, '.', '_' or '-', starting with a letter or digit`
 
 ### `invalid_client_name`
 

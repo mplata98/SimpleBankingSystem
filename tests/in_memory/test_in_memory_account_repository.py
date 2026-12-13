@@ -10,9 +10,8 @@ from banking.client import Client
 from banking.exceptions import AccountNotFoundError
 from banking.in_memory import InMemoryAccountRepository
 from banking.money import Currency
-from banking.transaction import SYSTEM_USER_ID
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import fixed_clock, usd
+from helpers import TEST_USER_ID, fixed_clock, usd
 
 
 async def test_added_account_can_be_read_after_commit(
@@ -91,7 +90,7 @@ async def test_update_persists_new_balance(
         await uow.accounts.add(account)
     async with new_uow() as uow:
         loaded = await uow.accounts.get(account.id)
-        loaded.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        loaded.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
         await uow.accounts.update(loaded)
 
     async with new_uow() as uow:
@@ -118,7 +117,7 @@ async def test_changing_a_loaded_account_without_update_changes_nothing(
     async with new_uow() as uow:
         loaded = await uow.accounts.get(account.id)
         # no update(): the deposit stays on this copy
-        loaded.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        loaded.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     async with new_uow() as uow:
         reloaded = await uow.accounts.get(account.id)
@@ -132,7 +131,7 @@ async def test_changing_an_account_after_add_changes_nothing(
     async with new_uow() as uow:
         await uow.accounts.add(account)
         # the repository stored a copy, not this object
-        account.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        account.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     async with new_uow() as uow:
         loaded = await uow.accounts.get(account.id)
@@ -147,10 +146,10 @@ async def test_changing_an_account_after_update_changes_nothing(
         await uow.accounts.add(account)
     async with new_uow() as uow:
         loaded = await uow.accounts.get(account.id)
-        loaded.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        loaded.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
         await uow.accounts.update(loaded)
         # after update(): the repository keeps its own copy
-        loaded.deposit(usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock)
+        loaded.deposit(usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
     async with new_uow() as uow:
         reloaded = await uow.accounts.get(account.id)

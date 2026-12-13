@@ -14,8 +14,15 @@ from banking.client import Client
 from banking.in_memory.account_repository import InMemoryAccountRepository
 from banking.in_memory.client_repository import InMemoryClientRepository
 from banking.in_memory.transaction_repository import InMemoryTransactionRepository
-from banking.repositories import AccountRepository, ClientRepository, TransactionRepository
+from banking.in_memory.user_repository import InMemoryUserRepository
+from banking.repositories import (
+    AccountRepository,
+    ClientRepository,
+    TransactionRepository,
+    UserRepository,
+)
 from banking.transaction import Transaction
+from banking.user import User
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -27,6 +34,7 @@ class InMemoryStorage:
     clients: dict[UUID, Client] = field(default_factory=dict)
     accounts: dict[UUID, Account] = field(default_factory=dict)
     transactions: dict[UUID, Transaction] = field(default_factory=dict)
+    users: dict[UUID, User] = field(default_factory=dict)
 
     def apply(self, changes: "InMemoryStorage") -> None:
         """Copy every entry of ``changes`` into this storage.
@@ -37,13 +45,14 @@ class InMemoryStorage:
         self.clients.update(changes.clients)
         self.accounts.update(changes.accounts)
         self.transactions.update(changes.transactions)
+        self.users.update(changes.users)
 
     @override
     def __repr__(self) -> str:
         # Counts, never contents: client names are personal data, and reprs end up in logs.
         return (
             f"InMemoryStorage(clients={len(self.clients)}, accounts={len(self.accounts)}, "
-            f"transactions={len(self.transactions)})"
+            f"transactions={len(self.transactions)}, users={len(self.users)})"
         )
 
 
@@ -60,6 +69,7 @@ class InMemoryUnitOfWork:
         self._clients: InMemoryClientRepository | None = None
         self._accounts: InMemoryAccountRepository | None = None
         self._transactions: InMemoryTransactionRepository | None = None
+        self._users: InMemoryUserRepository | None = None
 
     # The properties return the Protocol types, not InMemoryClientRepository: each
     # `return self._clients` is then where mypy checks that the class satisfies its Protocol.
@@ -97,6 +107,17 @@ class InMemoryUnitOfWork:
             raise RuntimeError("Use the repositories inside 'async with uow:'")
         return self._transactions
 
+    @property
+    def users(self) -> UserRepository:
+        """The user logins, as seen by this unit of work (its staged changes included).
+
+        Raises:
+            RuntimeError: If used outside an ``async with`` block.
+        """
+        if self._users is None:
+            raise RuntimeError("Use the repositories inside 'async with uow:'")
+        return self._users
+
     async def __aenter__(self) -> Self:
         """Start the block with an empty staging area.
 
@@ -119,6 +140,7 @@ class InMemoryUnitOfWork:
         self._transactions = InMemoryTransactionRepository(
             committed=self._storage.transactions, staged=staging.transactions
         )
+        self._users = InMemoryUserRepository(committed=self._storage.users, staged=staging.users)
         return self
 
     async def __aexit__(
@@ -142,6 +164,7 @@ class InMemoryUnitOfWork:
             self._clients = None
             self._accounts = None
             self._transactions = None
+            self._users = None
 
     # No __str__ on these infrastructure classes: they have no user-facing text, so str()
     # falls back to __repr__.

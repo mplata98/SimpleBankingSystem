@@ -44,7 +44,7 @@ def deposit(
     self, money: Money, *, client: Client, performed_by: UUID, clock: Clock = utc_now
 ) -> Transaction: ...
 
-account.deposit("100", client=client, performed_by=SYSTEM_USER_ID)
+account.deposit("100", client=client, performed_by=user.id)
 # mypy: Argument 1 to "deposit" of "Account" has incompatible type "str"; expected "Money"
 ```
 
@@ -81,7 +81,11 @@ pre-commit run --all-files    # run them by hand
 ```
 
 This repo uses it to run **gitleaks**, which blocks commits containing secrets or private
-information. Python projects often add ruff to pre-commit as well; here the editor and CI cover it.
+information. Note what a hook sees: `--all-files` hands every file to hooks that take file
+names, but our gitleaks hook doesn't take any (`pass_filenames: false`). It scans the **staged
+changes** (`gitleaks git --staged`), so with nothing staged `pre-commit run --all-files` passes
+without checking anything. To scan unstaged work, see
+[development.md](../project/development.md#secret-scanning-gitleaks). Python projects often add ruff to pre-commit as well; here the editor and CI cover it.
 
 ## Running it all automatically: CI
 

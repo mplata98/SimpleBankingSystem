@@ -4,22 +4,48 @@ The API fixtures live here too, not in ``tests/api/conftest.py``: test folders h
 ``__init__.py``, so mypy would see two top-level modules named ``conftest`` and stop.
 """
 
+import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import SecretStr
 
 from banking.account import Account
-from banking.api.dependencies import get_bank
+from banking.api.dependencies import get_bank, get_settings
 from banking.api.main import create_app
+from banking.api.settings import Settings
 from banking.bank import Bank
 from banking.client import Client
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency
-from banking.transaction import SYSTEM_USER_ID
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import fixed_clock, usd
+from banking.user import Role, User
+from helpers import (
+    TEST_PASSWORD,
+    TEST_PASSWORD_HASH,
+    TEST_SECRET_KEY,
+    TEST_USER_ID,
+    add_client,
+    bearer,
+    fixed_clock,
+    usd,
+)
+
+
+@pytest.fixture
+def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No exported BANKING_* variable and no developer .env may change the test.
+
+    Not autouse: only the tests that read the environment (settings, lifespan) need it, and
+    they name it, so the reader sees why.
+    """
+    for name in list(os.environ):  # a copy: delenv changes os.environ while we loop
+        if name.upper().startswith("BANKING_"):  # pydantic-settings matches case-insensitively
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)  # env_file=".env" is relative to the working directory
 
 
 @pytest.fixture
@@ -31,9 +57,20 @@ def client() -> Client:
 def account(client: Client) -> Account:
     """An open USD account of ``client`` holding 100.00 USD (not stored anywhere yet)."""
     account, _ = Account.open(
-        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     return account
+
+
+@pytest.fixture
+def user(client: Client) -> User:
+    """Ann Smith's customer login ``ann.smith`` (not stored anywhere yet)."""
+    return User(
+        username="ann.smith",
+        password_hash=TEST_PASSWORD_HASH,
+        role=Role.CUSTOMER,
+        client_id=client.id,
+    )
 
 
 @pytest.fixture
@@ -69,28 +106,87 @@ def bank(new_uow: UnitOfWorkFactory) -> Bank:
 @pytest.fixture
 async def opened_account(bank: Bank) -> Account:
     """Ann Smith's USD account, opened through ``bank`` with 100.00 USD."""
-    client = await bank.create_client("Ann Smith")
-    return await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    return await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
 
 
 @pytest.fixture
 async def opened_other_account(bank: Bank) -> Account:
     """Ben Jones's USD account, opened through ``bank`` with 100.00 USD."""
-    client = await bank.create_client("Ben Jones")
-    return await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    client = await add_client(bank, "Ben Jones", username="ben.jones")
+    return await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+
+
+# Users. Every stored test user has the password TEST_PASSWORD.
 
 
 @pytest.fixture
-def app(bank: Bank) -> FastAPI:
+async def admin(bank: Bank) -> User:
+    """The admin login ``admin``, stored through ``bank``."""
+    return await bank.create_admin("admin", TEST_PASSWORD_HASH)
+
+
+@pytest.fixture
+async def customer(bank: Bank, opened_account: Account) -> User:
+    """Ann Smith's customer login ``ann.smith``: the owner of ``opened_account``."""
+    return await bank.get_user_by_username("ann.smith")
+
+
+# The API. The app uses the test's ``bank`` and ``settings``; the three clients differ only in
+# who they are logged in as.
+
+
+@pytest.fixture
+def settings() -> Settings:
+    """Test settings: every field explicit, so no environment variable or .env can change them."""
+    return Settings(
+        jwt_secret_key=SecretStr(TEST_SECRET_KEY),
+        admin_username="admin",
+        admin_password=SecretStr(TEST_PASSWORD),
+        access_token_minutes=30,
+    )
+
+
+@pytest.fixture
+def app(bank: Bank, settings: Settings) -> FastAPI:
     """A fresh app whose routes use the test's ``bank`` (fixed clock, empty storage)."""
     app = create_app()
     app.dependency_overrides[get_bank] = lambda: bank
+    app.dependency_overrides[get_settings] = lambda: settings
     return app
 
 
-@pytest.fixture
-async def api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+def http_client(app: FastAPI, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
     """An HTTP client that calls ``app`` in-process (no server, no network, no lifespan)."""
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    return httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers)
+
+
+@pytest.fixture
+async def api(app: FastAPI, admin: User, settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client logged in as the **admin**, who may call every endpoint.
+
+    Most API tests use it: they test what an endpoint does, not who may call it.
+    """
+    async with http_client(app, bearer(admin, settings)) as client:
+        yield client
+
+
+@pytest.fixture
+async def customer_api(
+    app: FastAPI, customer: User, settings: Settings
+) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client logged in as the customer Ann Smith (owner of ``opened_account``)."""
+    async with http_client(app, bearer(customer, settings)) as client:
+        yield client
+
+
+@pytest.fixture
+async def anonymous_api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client without a token."""
+    async with http_client(app) as client:
         yield client

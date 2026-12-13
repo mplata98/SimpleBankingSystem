@@ -19,6 +19,7 @@ from banking.api.schemas.problems import ErrorCode, FieldError, Problem
 from banking.exceptions import (
     AccountClosedError,
     AccountNotFoundError,
+    AuthenticationError,
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
@@ -26,7 +27,11 @@ from banking.exceptions import (
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
+    InvalidUsernameError,
+    PermissionDeniedError,
     SameAccountTransferError,
+    UsernameTakenError,
+    UserNotFoundError,
 )
 
 PROBLEM_JSON: Final = "application/problem+json"
@@ -69,6 +74,10 @@ PROBLEM_TYPES: Final[Mapping[ErrorCode, ProblemType]] = {
     ErrorCode.SAME_ACCOUNT_TRANSFER: ProblemType(
         HTTPStatus.UNPROCESSABLE_ENTITY, "Same account transfer"
     ),
+    ErrorCode.NOT_AUTHENTICATED: ProblemType(HTTPStatus.UNAUTHORIZED, "Not authenticated"),
+    ErrorCode.FORBIDDEN: ProblemType(HTTPStatus.FORBIDDEN, "Forbidden"),
+    ErrorCode.INVALID_USERNAME: ProblemType(HTTPStatus.UNPROCESSABLE_ENTITY, "Invalid username"),
+    ErrorCode.USERNAME_TAKEN: ProblemType(HTTPStatus.CONFLICT, "Username taken"),
 }
 """Codes whose status and title we choose.
 
@@ -100,8 +109,21 @@ DOMAIN_ERROR_CODES: Final[Mapping[type[BankingError], ErrorCode]] = {
     InvalidClientNameError: ErrorCode.INVALID_CLIENT_NAME,
     InvalidTransferTitleError: ErrorCode.INVALID_TRANSFER_TITLE,
     SameAccountTransferError: ErrorCode.SAME_ACCOUNT_TRANSFER,
+    AuthenticationError: ErrorCode.NOT_AUTHENTICATED,
+    # A safe fallback: get_current_user and authenticate catch it first and raise
+    # AuthenticationError, so an unknown user never becomes a 404 that confirms a guess.
+    UserNotFoundError: ErrorCode.NOT_AUTHENTICATED,
+    PermissionDeniedError: ErrorCode.FORBIDDEN,
+    InvalidUsernameError: ErrorCode.INVALID_USERNAME,
+    UsernameTakenError: ErrorCode.USERNAME_TAKEN,
 }
 """The code of each domain exception (exact class; a test checks that every subclass is here)."""
+
+PROBLEM_HEADERS: Final[Mapping[ErrorCode, Mapping[str, str]]] = {
+    # RFC 6750 §3: a 401 from a resource protected by bearer tokens names the scheme.
+    ErrorCode.NOT_AUTHENTICATED: {"WWW-Authenticate": "Bearer"},
+}
+"""Extra response headers for a code; most codes have none."""
 
 
 class ProblemResponse(JSONResponse):
@@ -148,7 +170,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 detail = exc.detail
         # Unusual codes such as 499 are not HTTPStatus members, so they get a generic title.
         title = HTTPStatus(status).phrase if status in HTTPStatus else "Error"
-        # exc.headers keeps the 405's Allow header (and, later, WWW-Authenticate on a 401).
+        # exc.headers keeps the 405's Allow header.
         return _problem_response(
             status=status, code=code, title=title, detail=detail, headers=exc.headers
         )
@@ -172,6 +194,7 @@ def _known_problem(
         code=code,
         title=problem_type.title,
         detail=detail,
+        headers=PROBLEM_HEADERS.get(code),
         errors=errors,
     )
 

@@ -15,7 +15,7 @@ import pytest
 
 from banking.account import Account, AccountStatus
 from banking.bank import Bank
-from banking.client import ClientStatus
+from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
     AccountNotFoundError,
@@ -26,20 +26,36 @@ from banking.exceptions import (
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
+    InvalidUsernameError,
     SameAccountTransferError,
+    UsernameTakenError,
+    UserNotFoundError,
 )
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency, Money
-from banking.repositories import AccountRepository, TransactionRepository
+from banking.repositories import (
+    AccountRepository,
+    ClientRepository,
+    TransactionRepository,
+    UserRepository,
+)
 from banking.transaction import (
     MAX_TITLE_LENGTH,
-    SYSTEM_USER_ID,
     Clock,
     Transaction,
     TransactionType,
 )
 from banking.unit_of_work import UnitOfWorkFactory
-from helpers import FIXED_TIME, close_in_storage, fixed_clock, usd
+from banking.user import MAX_USERNAME_LENGTH, Role, User
+from helpers import (
+    FIXED_TIME,
+    TEST_PASSWORD_HASH,
+    TEST_USER_ID,
+    add_client,
+    close_in_storage,
+    fixed_clock,
+    usd,
+)
 
 # Every test builds its data through the `bank` fixture and asserts through Bank's methods, or
 # reads the committed storage through `new_uow` (the same storage the `bank` fixture uses).
@@ -130,6 +146,53 @@ class CrashingAccountUpdatesUnitOfWork(InMemoryUnitOfWork):
     def accounts(self) -> AccountRepository:  # Protocol type: mypy checks the fake
         # super().accounts runs the parent's getter: the real staged-plus-committed view.
         return CrashingAccountUpdates(super().accounts)
+
+
+class CrashingClients:
+    """A ClientRepository whose add() always fails."""
+
+    async def add(self, client: Client) -> None:
+        raise SimulatedCrashError
+
+    async def get(self, client_id: UUID) -> Client:
+        raise SimulatedCrashError
+
+    async def update(self, client: Client) -> None:
+        raise SimulatedCrashError
+
+    async def list_all(self) -> list[Client]:
+        return []
+
+
+class CrashingClientsUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork whose client repository fails."""
+
+    @property
+    @override
+    def clients(self) -> ClientRepository:  # Protocol type: mypy checks the fake
+        return CrashingClients()
+
+
+class CrashingUsers:
+    """A UserRepository whose add() always fails."""
+
+    async def add(self, user: User) -> None:
+        raise SimulatedCrashError
+
+    async def get(self, user_id: UUID) -> User:
+        raise SimulatedCrashError
+
+    async def get_by_username(self, username: str) -> User:
+        raise SimulatedCrashError
+
+
+class CrashingUsersUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork whose user repository fails."""
+
+    @property
+    @override
+    def users(self) -> UserRepository:  # Protocol type: mypy checks the fake
+        return CrashingUsers()
 
 
 # For transfers (CR 07): fail the N-th write of the whole operation, for N = 1 to 4. The counter
@@ -262,7 +325,7 @@ class GatedUnitOfWork(InMemoryUnitOfWork):
 
 
 async def test_create_client_returns_active_client_with_given_name(bank: Bank) -> None:
-    client = await bank.create_client("  Ann Smith ")
+    client = await add_client(bank, "  Ann Smith ")
 
     assert client.name == "Ann Smith"
     assert client.status is ClientStatus.ACTIVE
@@ -271,7 +334,7 @@ async def test_create_client_returns_active_client_with_given_name(bank: Bank) -
 async def test_bank_stores_clients_through_injected_unit_of_work_factory(
     bank: Bank, new_uow: UnitOfWorkFactory
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     # Read back without Bank: Bank wrote to the injected storage and keeps no store of its own.
     async with new_uow() as uow:
@@ -282,7 +345,7 @@ async def test_bank_stores_clients_through_injected_unit_of_work_factory(
 
 
 async def test_get_client_returns_created_client(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     loaded = await bank.get_client(client.id)
 
@@ -303,14 +366,14 @@ async def test_create_client_with_invalid_name_raises_and_stores_nothing(bank: B
     with pytest.raises(
         InvalidClientNameError, match=re.escape("Invalid client name: must not be empty")
     ):
-        await bank.create_client("   ")
+        await add_client(bank, "   ")
 
     assert await bank.list_clients() == []
 
 
 async def test_create_client_allows_duplicate_names(bank: Bank) -> None:
-    first = await bank.create_client("Ann Smith")
-    second = await bank.create_client("Ann Smith")
+    first = await add_client(bank, "Ann Smith")
+    second = await add_client(bank, "Ann Smith")
 
     clients = await bank.list_clients()
 
@@ -319,9 +382,9 @@ async def test_create_client_allows_duplicate_names(bank: Bank) -> None:
 
 
 async def test_list_clients_returns_all_clients_in_creation_order(bank: Bank) -> None:
-    ann = await bank.create_client("Ann Smith")
-    bob = await bank.create_client("Bob Jones")
-    cara = await bank.create_client("Cara Lee")
+    ann = await add_client(bank, "Ann Smith")
+    bob = await add_client(bank, "Bob Jones")
+    cara = await add_client(bank, "Cara Lee")
 
     clients = await bank.list_clients()
 
@@ -335,7 +398,7 @@ async def test_list_clients_without_clients_returns_empty_list(bank: Bank) -> No
 
 
 async def test_changing_a_returned_client_changes_nothing_stored(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     # The domain method on the returned snapshot, not bank.rename_client: nothing is stored.
     client.rename("Ann Jones")
@@ -345,9 +408,11 @@ async def test_changing_a_returned_client_changes_nothing_stored(bank: Bank) -> 
 
 
 async def test_open_account_returns_open_account_with_initial_balance(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
 
     assert account.client_id == client.id
     assert account.currency is Currency.USD
@@ -358,9 +423,11 @@ async def test_open_account_returns_open_account_with_initial_balance(bank: Bank
 async def test_open_account_with_positive_balance_records_opening_deposit(
     bank: Bank, new_uow: UnitOfWorkFactory
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
 
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(account.id)
@@ -372,21 +439,23 @@ async def test_open_account_with_positive_balance_records_opening_deposit(
     assert opening.account_id == account.id
     assert opening.client_id == client.id
     assert opening.client_name == "Ann Smith"
-    assert opening.performed_by == SYSTEM_USER_ID
+    assert opening.performed_by == TEST_USER_ID  # the performed_by argument
     assert opening.timestamp == FIXED_TIME  # the injected clock reached the transaction
 
 
 async def test_open_account_with_zero_balance_records_no_transaction(
-    bank: Bank, new_uow: UnitOfWorkFactory
+    bank: Bank, new_uow: UnitOfWorkFactory, admin: User
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
-    account = await bank.open_account(client.id, Currency.USD, usd("0.00"))
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+    )
 
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(account.id)
     assert ledger == []
-    loaded = await bank.get_account(account.id)
+    loaded = await bank.get_account(account.id, actor=admin)
     assert loaded.balance == usd("0.00")
 
 
@@ -394,7 +463,7 @@ async def test_open_account_for_unknown_client_raises_client_not_found(bank: Ban
     unknown_id = uuid4()
 
     with pytest.raises(ClientNotFoundError, match=re.escape(f"Client {unknown_id} not found")):
-        await bank.open_account(unknown_id, Currency.USD, usd("100.00"))
+        await bank.open_account(unknown_id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID)
 
 
 @pytest.mark.parametrize(
@@ -422,41 +491,45 @@ async def test_open_account_with_invalid_initial_balance_raises_and_stores_nothi
     error: type[BankingError],
     message: str,
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     with pytest.raises(error, match=re.escape(message)):
-        await bank.open_account(client.id, currency, initial_balance)
+        await bank.open_account(client.id, currency, initial_balance, performed_by=TEST_USER_ID)
 
     assert await bank.list_accounts(client.id) == []
 
 
-async def test_get_account_returns_opened_account(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
+async def test_get_account_returns_opened_account(bank: Bank, admin: User) -> None:
+    client = await add_client(bank, "Ann Smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
 
-    loaded = await bank.get_account(account.id)
+    loaded = await bank.get_account(account.id, actor=admin)
 
     assert loaded.id == account.id
     assert loaded.client_id == client.id
     assert loaded.balance == usd("100.00")
 
 
-async def test_get_unknown_account_raises_account_not_found(bank: Bank) -> None:
+async def test_get_unknown_account_raises_account_not_found(bank: Bank, admin: User) -> None:
     unknown_id = uuid4()
 
     with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
-        await bank.get_account(unknown_id)
+        await bank.get_account(unknown_id, actor=admin)
 
 
 async def test_open_account_stores_account_and_opening_deposit_in_one_unit_of_work(
     bank: Bank, storage: InMemoryStorage
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
     # The same storage as `bank`, but every ledger write fails.
     crashing_bank = Bank(new_uow=lambda: CrashingLedgerUnitOfWork(storage), clock=fixed_clock)
 
     with pytest.raises(SimulatedCrashError):
-        await crashing_bank.open_account(client.id, Currency.USD, usd("100.00"))
+        await crashing_bank.open_account(
+            client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+        )
 
     # The ledger write failed, so the account staged in the same unit of work was discarded.
     assert await bank.list_accounts(client.id) == []
@@ -465,22 +538,30 @@ async def test_open_account_stores_account_and_opening_deposit_in_one_unit_of_wo
 async def test_open_account_stores_no_opening_deposit_when_account_write_fails(
     bank: Bank, storage: InMemoryStorage
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
     crashing_bank = Bank(new_uow=lambda: CrashingAccountsUnitOfWork(storage), clock=fixed_clock)
 
     with pytest.raises(SimulatedCrashError):
-        await crashing_bank.open_account(client.id, Currency.USD, usd("100.00"))
+        await crashing_bank.open_account(
+            client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+        )
 
     # No account ID exists to query the ledger by, so observe the committed store through its
     # public summary: the client is there, and no account or orphan ledger entry.
-    assert repr(storage) == "InMemoryStorage(clients=1, accounts=0, transactions=0)"
+    assert repr(storage) == "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1)"
 
 
 async def test_client_can_open_several_accounts_in_same_and_other_currencies(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
-    first_usd = await bank.open_account(client.id, Currency.USD, usd("100.00"))
-    second_usd = await bank.open_account(client.id, Currency.USD, usd("0.00"))
-    eur = await bank.open_account(client.id, Currency.EUR, Money(Decimal("0.00"), Currency.EUR))
+    client = await add_client(bank, "Ann Smith")
+    first_usd = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    second_usd = await bank.open_account(
+        client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+    )
+    eur = await bank.open_account(
+        client.id, Currency.EUR, Money(Decimal("0.00"), Currency.EUR), performed_by=TEST_USER_ID
+    )
 
     accounts = await bank.list_accounts(client.id)
 
@@ -488,10 +569,12 @@ async def test_client_can_open_several_accounts_in_same_and_other_currencies(ban
 
 
 async def test_list_accounts_returns_only_that_clients_accounts(bank: Bank) -> None:
-    ann = await bank.create_client("Ann Smith")
-    bob = await bank.create_client("Bob Jones")
-    anns_account = await bank.open_account(ann.id, Currency.USD, usd("100.00"))
-    await bank.open_account(bob.id, Currency.USD, usd("100.00"))
+    ann = await add_client(bank, "Ann Smith")
+    bob = await add_client(bank, "Bob Jones")
+    anns_account = await bank.open_account(
+        ann.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    await bank.open_account(bob.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID)
 
     accounts = await bank.list_accounts(ann.id)
 
@@ -499,7 +582,7 @@ async def test_list_accounts_returns_only_that_clients_accounts(bank: Bank) -> N
 
 
 async def test_list_accounts_of_client_without_accounts_returns_empty_list(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     accounts = await bank.list_accounts(client.id)
 
@@ -514,7 +597,7 @@ async def test_list_accounts_of_unknown_client_raises_client_not_found(bank: Ban
 
 
 async def test_rename_client_changes_name(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     renamed = await bank.rename_client(client.id, "Ann Jones")
 
@@ -527,8 +610,10 @@ async def test_rename_client_changes_name(bank: Bank) -> None:
 async def test_rename_client_keeps_old_name_in_existing_transactions(
     bank: Bank, new_uow: UnitOfWorkFactory
 ) -> None:
-    client = await bank.create_client("Ann Smith")
-    account = await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    client = await add_client(bank, "Ann Smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
 
     await bank.rename_client(client.id, "Ann Jones")
 
@@ -547,7 +632,7 @@ async def test_rename_unknown_client_raises_client_not_found(bank: Bank) -> None
 
 
 async def test_rename_client_with_invalid_name_raises_and_keeps_old_name(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     with pytest.raises(
         InvalidClientNameError, match=re.escape("Invalid client name: must not be empty")
@@ -566,32 +651,43 @@ async def test_rename_client_with_invalid_name_raises_and_keeps_old_name(bank: B
     ("method", "parameter"),
     [
         ("get_client", "client_id"),
-        ("get_account", "account_id"),
         ("list_accounts", "client_id"),
     ],
 )
 async def test_lookup_with_string_id_raises_type_error(
     bank: Bank, method: str, parameter: str
 ) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     # getattr returns Any, so mypy accepts the str argument without a type: ignore.
     with pytest.raises(TypeError, match=re.escape(f"{parameter} must be a UUID, not str")):
         await getattr(bank, method)(str(client.id))
 
 
+async def test_get_account_with_string_id_raises_type_error(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    with pytest.raises(TypeError, match=re.escape("account_id must be a UUID, not str")):
+        await bank.get_account(str(opened_account.id), actor=admin)  # type: ignore[arg-type]  # runtime guard
+
+
 async def test_rename_client_with_string_id_raises_type_error(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     with pytest.raises(TypeError, match=re.escape("client_id must be a UUID, not str")):
         await bank.rename_client(str(client.id), "Ann Jones")  # type: ignore[arg-type]  # runtime guard
 
 
 async def test_open_account_with_string_client_id_raises_type_error(bank: Bank) -> None:
-    client = await bank.create_client("Ann Smith")
+    client = await add_client(bank, "Ann Smith")
 
     with pytest.raises(TypeError, match=re.escape("client_id must be a UUID, not str")):
-        await bank.open_account(str(client.id), Currency.USD, usd("100.00"))  # type: ignore[arg-type]  # runtime guard
+        await bank.open_account(
+            str(client.id),  # type: ignore[arg-type]  # runtime guard
+            Currency.USD,
+            usd("100.00"),
+            performed_by=TEST_USER_ID,
+        )
 
 
 def test_bank_repr_shows_unit_of_work_factory_and_clock(new_uow: UnitOfWorkFactory) -> None:
@@ -601,15 +697,192 @@ def test_bank_repr_shows_unit_of_work_factory_and_clock(new_uow: UnitOfWorkFacto
     assert repr(bank) == f"Bank(new_uow={new_uow!r}, clock={fixed_clock!r})"
 
 
+# Logins (CR 11): create_client also creates the client's customer login, in one unit of work.
+
+
+async def test_create_client_stores_the_customer_login(bank: Bank) -> None:
+    client = await bank.create_client(
+        "Ann Smith", username="Ann.Smith", password_hash=TEST_PASSWORD_HASH
+    )
+
+    user = await bank.get_user_by_username("ann.smith")
+    assert user.role is Role.CUSTOMER
+    assert user.client_id == client.id
+    assert user.password_hash == TEST_PASSWORD_HASH
+    assert user.username == "ann.smith"  # stored in lower case
+
+
+async def test_create_client_with_taken_username_raises_and_stores_no_client(
+    bank: Bank,
+) -> None:
+    first = await add_client(bank, "Ann Smith", username="ann.smith")
+
+    with pytest.raises(UsernameTakenError, match=re.escape("Username is already taken")):
+        await add_client(bank, "Ann Jones", username="ANN.SMITH")
+
+    # The client was staged in the same unit of work as the login, so it was discarded too.
+    assert [client.id for client in await bank.list_clients()] == [first.id]
+
+
+async def test_create_client_with_invalid_username_raises_and_stores_nothing(
+    bank: Bank, storage: InMemoryStorage
+) -> None:
+    with pytest.raises(InvalidUsernameError):
+        await add_client(bank, "Ann Smith", username="ann smith")
+
+    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0)"
+
+
+@pytest.mark.parametrize(
+    "crashing_uow",
+    [CrashingClientsUnitOfWork, CrashingUsersUnitOfWork],
+    ids=["client-write", "user-write"],
+)
+async def test_create_client_stores_nothing_when_a_write_fails(
+    storage: InMemoryStorage, crashing_uow: type[InMemoryUnitOfWork]
+) -> None:
+    crashing_bank = Bank(new_uow=lambda: crashing_uow(storage), clock=fixed_clock)
+
+    with pytest.raises(SimulatedCrashError):
+        await add_client(crashing_bank, "Ann Smith")
+
+    # Neither a client without a login nor a login without a client.
+    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0)"
+
+
+async def test_create_client_checks_name_before_username(bank: Bank) -> None:
+    # Both are invalid: the name is reported, as it is the first field.
+    with pytest.raises(InvalidClientNameError):
+        await add_client(bank, "   ", username="ann smith")
+
+
+async def test_create_admin_stores_an_admin(bank: Bank) -> None:
+    admin = await bank.create_admin("Admin", TEST_PASSWORD_HASH)
+
+    loaded = await bank.get_user(admin.id)
+    assert loaded.username == "admin"
+    assert loaded.role is Role.ADMIN
+    assert loaded.client_id is None
+    assert loaded.is_active is True
+
+
+async def test_create_admin_with_taken_username_raises_username_taken(bank: Bank) -> None:
+    await add_client(bank, "Ann Smith", username="ann.smith")
+
+    with pytest.raises(UsernameTakenError):
+        await bank.create_admin("ann.smith", TEST_PASSWORD_HASH)
+
+
+# The two ways to create a user, both named "ann.smith", for the race test below.
+type _UserCreation = Callable[[Bank], Awaitable[Client | User]]
+
+
+async def create_ann_client(bank: Bank) -> Client:
+    return await add_client(bank, "Ann Smith", username="ann.smith")
+
+
+async def create_ann_admin(bank: Bank) -> User:
+    return await bank.create_admin("ann.smith", TEST_PASSWORD_HASH)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (create_ann_client, create_ann_client),
+        (create_ann_admin, create_ann_client),
+        (create_ann_admin, create_ann_admin),
+    ],
+    ids=["client-client", "admin-client", "admin-admin"],
+)
+async def test_concurrent_user_creation_with_same_username_creates_one(
+    racing_bank: Bank, storage: InMemoryStorage, first: _UserCreation, second: _UserCreation
+) -> None:
+    # racing_bank pauses before each commit: without the users lock, both creations would pass
+    # the uniqueness check before either committed.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            first(racing_bank), second(racing_bank), return_exceptions=True
+        )
+
+    assert [type(result) for result in results].count(UsernameTakenError) == 1
+    assert len(storage.users) == 1
+    # A client is stored only with its login: never one whose login lost the race.
+    stored_clients = [result for result in results if isinstance(result, Client)]
+    assert len(storage.clients) == len(stored_clients)
+
+
+# Users (CR 11). These tests store the user directly through the unit of work.
+
+
+async def store_user(new_uow: UnitOfWorkFactory, user: User) -> None:
+    """Store ``user`` without Bank."""
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+
+async def test_get_user_returns_the_stored_user(
+    bank: Bank, new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    await store_user(new_uow, user)
+
+    loaded = await bank.get_user(user.id)
+
+    assert loaded.id == user.id
+    assert loaded.username == "ann.smith"
+
+
+async def test_get_unknown_user_raises_user_not_found(bank: Bank) -> None:
+    unknown_id = uuid4()
+
+    with pytest.raises(UserNotFoundError, match=re.escape(f"User {unknown_id} not found")):
+        await bank.get_user(unknown_id)
+
+
+async def test_get_user_with_string_id_raises_type_error(bank: Bank, user: User) -> None:
+    with pytest.raises(TypeError, match=re.escape("user_id must be a UUID, not str")):
+        await bank.get_user(str(user.id))  # type: ignore[arg-type]  # runtime guard
+
+
+@pytest.mark.parametrize("username", ["ann.smith", "Ann.Smith", "ANN.SMITH"])
+async def test_get_user_by_username_ignores_case(
+    bank: Bank, new_uow: UnitOfWorkFactory, user: User, username: str
+) -> None:
+    await store_user(new_uow, user)
+
+    loaded = await bank.get_user_by_username(username)
+
+    assert loaded.id == user.id
+
+
+@pytest.mark.parametrize(
+    "username",
+    ["", "a" * (MAX_USERNAME_LENGTH + 1), "ann smith", "\u212aelvin"],
+    ids=["empty", "too-long", "space", "kelvin-sign"],
+)
+async def test_get_user_by_username_with_name_breaking_the_rules_raises_user_not_found(
+    bank: Bank, new_uow: UnitOfWorkFactory, username: str
+) -> None:
+    # "kelvin" is what .lower() makes of the KELVIN SIGN spelling: it must still not be found.
+    kelvin = User(username="kelvin", password_hash=TEST_PASSWORD_HASH, role=Role.ADMIN)
+    await store_user(new_uow, kelvin)
+
+    # Only UserNotFoundError, never InvalidUsernameError: login gives one 401 for every case.
+    with pytest.raises(UserNotFoundError, match=re.escape("User not found")):
+        await bank.get_user_by_username(username)
+
+
+async def test_get_user_by_username_with_non_string_raises_type_error(bank: Bank) -> None:
+    with pytest.raises(TypeError, match=re.escape("username must be a str, not int")):
+        await bank.get_user_by_username(42)  # type: ignore[arg-type]  # runtime guard
+
+
 # Deposits and withdrawals (CR 06). Most tests start from `opened_account` (conftest): 100.00 USD.
 
 
 async def test_deposit_returns_transaction_and_increases_balance(
-    bank: Bank, opened_account: Account
+    bank: Bank, opened_account: Account, admin: User
 ) -> None:
-    user_id = uuid4()  # not SYSTEM_USER_ID: proves performed_by is passed through
-
-    transaction = await bank.deposit(opened_account.id, usd("50.00"), performed_by=user_id)
+    transaction = await bank.deposit(opened_account.id, usd("50.00"), actor=admin)
 
     assert transaction.type is TransactionType.DEPOSIT
     assert transaction.amount == usd("50.00")
@@ -617,26 +890,26 @@ async def test_deposit_returns_transaction_and_increases_balance(
     assert transaction.account_id == opened_account.id
     assert transaction.client_id == opened_account.client_id
     assert transaction.client_name == "Ann Smith"
-    assert transaction.performed_by == user_id
+    assert transaction.performed_by == admin.id
     assert transaction.timestamp == FIXED_TIME  # the Bank's clock reached the transaction
-    assert (await bank.get_account(opened_account.id)).balance == usd("150.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("150.00")
 
 
-async def test_deposit_records_clients_current_name(bank: Bank, opened_account: Account) -> None:
+async def test_deposit_records_clients_current_name(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
     await bank.rename_client(opened_account.client_id, "Ann Jones")
 
-    transaction = await bank.deposit(opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+    transaction = await bank.deposit(opened_account.id, usd("10.00"), actor=admin)
 
     # The owner is loaded for every operation, so the snapshot is the name at deposit time.
     assert transaction.client_name == "Ann Jones"
 
 
 async def test_withdraw_returns_transaction_and_decreases_balance(
-    bank: Bank, opened_account: Account
+    bank: Bank, opened_account: Account, admin: User
 ) -> None:
-    user_id = uuid4()
-
-    transaction = await bank.withdraw(opened_account.id, usd("30.00"), performed_by=user_id)
+    transaction = await bank.withdraw(opened_account.id, usd("30.00"), actor=admin)
 
     assert transaction.type is TransactionType.WITHDRAWAL
     assert transaction.amount == usd("30.00")
@@ -644,15 +917,17 @@ async def test_withdraw_returns_transaction_and_decreases_balance(
     assert transaction.account_id == opened_account.id
     assert transaction.client_id == opened_account.client_id
     assert transaction.client_name == "Ann Smith"
-    assert transaction.performed_by == user_id
+    assert transaction.performed_by == admin.id
     assert transaction.timestamp == FIXED_TIME
-    assert (await bank.get_account(opened_account.id)).balance == usd("70.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("70.00")
 
 
-async def test_withdraw_entire_balance_leaves_zero(bank: Bank, opened_account: Account) -> None:
-    await bank.withdraw(opened_account.id, usd("100.00"), performed_by=SYSTEM_USER_ID)
+async def test_withdraw_entire_balance_leaves_zero(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    await bank.withdraw(opened_account.id, usd("100.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("0.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("0.00")
 
 
 # Runs a test for both operations by passing the unbound methods, called as
@@ -668,10 +943,9 @@ async def test_operation_appends_returned_transaction_to_ledger(
     new_uow: UnitOfWorkFactory,
     opened_account: Account,
     operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
 ) -> None:
-    transaction = await operation(
-        bank, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
-    )
+    transaction = await operation(bank, opened_account.id, usd("10.00"), actor=admin)
 
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
@@ -736,12 +1010,13 @@ async def test_operation_with_invalid_money_raises_and_stores_nothing(
     money: Money,
     error: type[BankingError],
     message: str,
+    admin: User,
 ) -> None:
     # The full message: Bank neither wraps nor rewords the domain error.
     with pytest.raises(error, match=re.escape(message)):
-        await operation(bank, opened_account.id, money, performed_by=SYSTEM_USER_ID)
+        await operation(bank, opened_account.id, money, actor=admin)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
     assert len(ledger) == 1  # only the opening deposit
@@ -753,15 +1028,16 @@ async def test_operation_on_closed_account_raises_and_stores_nothing(
     new_uow: UnitOfWorkFactory,
     opened_account: Account,
     operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
 ) -> None:
     await close_in_storage(new_uow, opened_account.id)
 
     with pytest.raises(
         AccountClosedError, match=re.escape(f"Account {opened_account.id} is closed")
     ):
-        await operation(bank, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+        await operation(bank, opened_account.id, usd("10.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
     assert len(ledger) == 1
@@ -769,37 +1045,37 @@ async def test_operation_on_closed_account_raises_and_stores_nothing(
 
 @OPERATIONS
 async def test_operation_on_unknown_account_raises_account_not_found(
-    bank: Bank, operation: Callable[..., Awaitable[Transaction]]
+    bank: Bank, operation: Callable[..., Awaitable[Transaction]], admin: User
 ) -> None:
     unknown_id = uuid4()
 
     with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
-        await operation(bank, unknown_id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+        await operation(bank, unknown_id, usd("10.00"), actor=admin)
 
 
-# Each call gets (bank, known account ID, unknown account ID) and uses the unknown one somewhere.
-type _AccountCall = Callable[[Bank, UUID, UUID], Awaitable[Transaction]]
+# Each call gets (bank, actor, known account ID, unknown account ID) and uses the unknown one.
+type _UnknownAccountCall = Callable[[Bank, User, UUID, UUID], Awaitable[Transaction]]
 
 
 @pytest.mark.parametrize(
     "call",
     [
-        lambda bank, _, unknown: bank.deposit(unknown, usd("10.00"), performed_by=SYSTEM_USER_ID),
-        lambda bank, _, unknown: bank.withdraw(unknown, usd("10.00"), performed_by=SYSTEM_USER_ID),
-        lambda bank, known, unknown: bank.transfer(
-            unknown, known, usd("10.00"), performed_by=SYSTEM_USER_ID
+        lambda bank, actor, _, unknown: bank.deposit(unknown, usd("10.00"), actor=actor),
+        lambda bank, actor, _, unknown: bank.withdraw(unknown, usd("10.00"), actor=actor),
+        lambda bank, actor, known, unknown: bank.transfer(
+            unknown, known, usd("10.00"), actor=actor
         ),
-        lambda bank, known, unknown: bank.transfer(
-            known, unknown, usd("10.00"), performed_by=SYSTEM_USER_ID
+        lambda bank, actor, known, unknown: bank.transfer(
+            known, unknown, usd("10.00"), actor=actor
         ),
     ],
     ids=["deposit", "withdraw", "transfer-from-unknown", "transfer-to-unknown"],
 )
 async def test_operation_on_unknown_account_leaves_no_lock_behind(
-    bank: Bank, opened_account: Account, call: _AccountCall
+    bank: Bank, opened_account: Account, admin: User, call: _UnknownAccountCall
 ) -> None:
     with pytest.raises(AccountNotFoundError):
-        await call(bank, opened_account.id, uuid4())
+        await call(bank, admin, opened_account.id, uuid4())
 
     # White-box on purpose: the lock registry has no public view, and adding one only for this
     # test would be API for tests (the same stated exception as repr(storage) in CR 05). Locks
@@ -812,26 +1088,13 @@ async def test_operation_on_unknown_account_leaves_no_lock_behind(
 
 @OPERATIONS
 async def test_operation_with_string_account_id_raises_type_error(
-    bank: Bank, opened_account: Account, operation: Callable[..., Awaitable[Transaction]]
-) -> None:
-    with pytest.raises(TypeError, match=re.escape("account_id must be a UUID, not str")):
-        await operation(bank, str(opened_account.id), usd("10.00"), performed_by=SYSTEM_USER_ID)
-
-
-@OPERATIONS
-async def test_operation_with_string_performed_by_raises_type_error(
     bank: Bank,
-    new_uow: UnitOfWorkFactory,
     opened_account: Account,
     operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
 ) -> None:
-    with pytest.raises(TypeError, match=re.escape("performed_by must be a UUID, not str")):
-        await operation(bank, opened_account.id, usd("10.00"), performed_by=str(SYSTEM_USER_ID))
-
-    # Nothing downstream checks performed_by: without Bank's guard, the str would be stored.
-    async with new_uow() as uow:
-        ledger = await uow.transactions.list_by_account(opened_account.id)
-    assert len(ledger) == 1
+    with pytest.raises(TypeError, match=re.escape("account_id must be a UUID, not str")):
+        await operation(bank, str(opened_account.id), usd("10.00"), actor=admin)
 
 
 @OPERATIONS
@@ -840,14 +1103,15 @@ async def test_operation_stores_nothing_when_ledger_write_fails(
     storage: InMemoryStorage,
     opened_account: Account,
     operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
 ) -> None:
     crashing_bank = Bank(new_uow=lambda: CrashingLedgerUnitOfWork(storage), clock=fixed_clock)
 
     with pytest.raises(SimulatedCrashError):
-        await operation(crashing_bank, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+        await operation(crashing_bank, opened_account.id, usd("10.00"), actor=admin)
 
     # The ledger write failed, so the balance change staged in the same unit of work was dropped.
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
 
 
 @OPERATIONS
@@ -856,13 +1120,14 @@ async def test_operation_stores_no_ledger_entry_when_account_write_fails(
     new_uow: UnitOfWorkFactory,
     opened_account: Account,
     operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
 ) -> None:
     crashing_bank = Bank(
         new_uow=lambda: CrashingAccountUpdatesUnitOfWork(storage), clock=fixed_clock
     )
 
     with pytest.raises(SimulatedCrashError):
-        await operation(crashing_bank, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+        await operation(crashing_bank, opened_account.id, usd("10.00"), actor=admin)
 
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
@@ -874,14 +1139,14 @@ async def test_operation_stores_no_ledger_entry_when_account_write_fails(
 
 
 async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
-    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
 ) -> None:
     # gather, not a TaskGroup: five failures are expected, and a TaskGroup would cancel the
     # other tasks at the first one. return_exceptions=True collects them as results.
     async with asyncio.timeout(1):
         results = await asyncio.gather(
             *(
-                racing_bank.withdraw(opened_account.id, usd("20.00"), performed_by=SYSTEM_USER_ID)
+                racing_bank.withdraw(opened_account.id, usd("20.00"), actor=admin)
                 for _ in range(10)
             ),
             return_exceptions=True,
@@ -891,7 +1156,7 @@ async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
         Transaction: 5,
         InsufficientFundsError: 5,
     }
-    assert (await bank.get_account(opened_account.id)).balance == usd("0.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("0.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
     # Catches a lost update on its own: without the lock, the ledger has ten withdrawals.
@@ -902,26 +1167,25 @@ async def test_concurrent_withdrawals_on_one_account_cannot_overdraw(
 
 
 async def test_concurrent_deposits_on_one_account_lose_no_update(
-    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
 ) -> None:
     async with asyncio.timeout(1):
         await asyncio.gather(
-            *(
-                racing_bank.deposit(opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
-                for _ in range(10)
-            )
+            *(racing_bank.deposit(opened_account.id, usd("10.00"), actor=admin) for _ in range(10))
         )
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("200.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("200.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
     assert len(ledger) == 11
 
 
 async def test_operation_on_another_account_does_not_wait_for_a_locked_account(
-    bank: Bank, storage: InMemoryStorage, opened_account: Account
+    bank: Bank, storage: InMemoryStorage, opened_account: Account, admin: User
 ) -> None:
-    second = await bank.open_account(opened_account.client_id, Currency.USD, usd("100.00"))
+    second = await bank.open_account(
+        opened_account.client_id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
     reached = asyncio.Event()
     release = asyncio.Event()
     # Each balance operation opens two units of work: a read-only existence check before the
@@ -938,18 +1202,218 @@ async def test_operation_on_another_account_does_not_wait_for_a_locked_account(
     gated_bank = Bank(new_uow=lambda: next(units), clock=fixed_clock)
 
     async with asyncio.TaskGroup() as tg:
-        paused = tg.create_task(
-            gated_bank.withdraw(opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
-        )
+        paused = tg.create_task(gated_bank.withdraw(opened_account.id, usd("10.00"), actor=admin))
         async with asyncio.timeout(1):
             await reached.wait()  # the withdrawal holds the first account's lock, paused
             # The same Bank: a second one would have its own locks and never wait anyway.
-            await gated_bank.deposit(second.id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+            await gated_bank.deposit(second.id, usd("10.00"), actor=admin)
         assert not paused.done()  # it really was still holding the lock
         release.set()
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("90.00")
-    assert (await bank.get_account(second.id)).balance == usd("110.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("90.00")
+    assert (await bank.get_account(second.id, actor=admin)).balance == usd("110.00")
+
+
+# Ownership (CR 11). `customer` is Ann Smith's login: she owns `opened_account`, and
+# `opened_other_account` (Ben Jones's) is foreign to her. "Not yours" is "not found".
+
+# Each call gets (bank, actor, account ID, other account ID) and acts on the first account; a
+# transfer sends from it to the other one.
+type _AccountCall = Callable[[Bank, User, UUID, UUID], Awaitable[object]]
+
+ACCOUNT_CALLS = pytest.mark.parametrize(
+    "call",
+    [
+        lambda bank, actor, account, _: bank.deposit(account, usd("10.00"), actor=actor),
+        lambda bank, actor, account, _: bank.withdraw(account, usd("10.00"), actor=actor),
+        lambda bank, actor, account, _: bank.get_account(account, actor=actor),
+        lambda bank, actor, account, _: bank.statement(account, actor=actor),
+        lambda bank, actor, account, other: bank.transfer(
+            account, other, usd("10.00"), actor=actor
+        ),
+    ],
+    ids=["deposit", "withdraw", "get_account", "statement", "transfer-sender"],
+)
+
+
+@ACCOUNT_CALLS
+async def test_customer_operation_on_foreign_account_raises_account_not_found(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    foreign_id = opened_other_account.id
+
+    # Exactly the unknown-ID message: nothing tells the account exists.
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {foreign_id} not found")):
+        await call(bank, customer, foreign_id, opened_account.id)
+
+    async with new_uow() as uow:
+        foreign_ledger = await uow.transactions.list_by_account(foreign_id)
+        own_ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert len(foreign_ledger) == len(own_ledger) == 1  # only the opening deposits
+
+
+@ACCOUNT_CALLS
+async def test_customer_operation_on_foreign_account_creates_no_lock(
+    bank: Bank,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    with pytest.raises(AccountNotFoundError):
+        await call(bank, customer, opened_other_account.id, opened_account.id)
+
+    # White-box, as in test_operation_on_unknown_account_leaves_no_lock_behind: probing foreign
+    # IDs must not grow the lock registry, so ownership is checked before any lock is taken.
+    assert not bank._locks
+
+
+@ACCOUNT_CALLS
+async def test_customer_operation_on_own_account_succeeds(
+    bank: Bank,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    result = await call(bank, customer, opened_account.id, opened_other_account.id)
+
+    assert result is not None
+
+
+@ACCOUNT_CALLS
+async def test_admin_may_operate_any_account(
+    bank: Bank,
+    admin: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    # The admin owns neither account (an admin has no client).
+    result = await call(bank, admin, opened_other_account.id, opened_account.id)
+
+    assert result is not None
+
+
+@ACCOUNT_CALLS
+async def test_inactive_actor_operates_nothing(
+    bank: Bank,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    customer.is_active = False  # the API never gets this far: it rejects the token with a 401
+
+    with pytest.raises(AccountNotFoundError):
+        await call(bank, customer, opened_account.id, opened_other_account.id)
+
+
+@ACCOUNT_CALLS
+async def test_operation_with_non_user_actor_raises_type_error(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+    call: _AccountCall,
+) -> None:
+    with pytest.raises(TypeError, match=re.escape("actor must be a User, not UUID")):
+        await call(bank, customer.id, opened_account.id, opened_other_account.id)  # type: ignore[arg-type]  # runtime guard
+
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert len(ledger) == 1
+
+
+async def test_customer_can_transfer_to_another_clients_account(
+    bank: Bank,
+    admin: User,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+) -> None:
+    await bank.transfer(opened_account.id, opened_other_account.id, usd("30.00"), actor=customer)
+
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("70.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("130.00")
+
+
+async def test_foreign_statement_is_not_found_before_bounds_are_checked(
+    bank: Bank, customer: User, opened_other_account: Account
+) -> None:
+    foreign_id = opened_other_account.id
+
+    # A naive bound is invalid, but the ownership check comes first: a 404, never a 422 that
+    # would tell the account exists.
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {foreign_id} not found")):
+        await bank.statement(foreign_id, actor=customer, start=datetime(2026, 1, 1))
+
+
+@OPERATIONS
+async def test_deposit_records_the_actor_as_performed_by(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    customer: User,
+    opened_account: Account,
+    operation: Callable[..., Awaitable[Transaction]],
+) -> None:
+    transaction = await operation(bank, opened_account.id, usd("10.00"), actor=customer)
+
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert transaction.performed_by == customer.id
+    assert ledger[-1].performed_by == customer.id
+
+
+async def test_transfer_records_the_actor_on_both_entries(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    customer: User,
+    opened_account: Account,
+    opened_other_account: Account,
+) -> None:
+    await bank.transfer(opened_account.id, opened_other_account.id, usd("10.00"), actor=customer)
+
+    async with new_uow() as uow:
+        outgoing = (await uow.transactions.list_by_account(opened_account.id))[-1]
+        incoming = (await uow.transactions.list_by_account(opened_other_account.id))[-1]
+    # The receiver's entry too: the sender made it, not the receiver.
+    assert outgoing.performed_by == incoming.performed_by == customer.id
+
+
+async def test_open_account_records_performed_by_on_the_opening_deposit(
+    bank: Bank, new_uow: UnitOfWorkFactory, admin: User
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    account = await bank.open_account(client.id, Currency.USD, usd("100.00"), performed_by=admin.id)
+
+    async with new_uow() as uow:
+        [opening] = await uow.transactions.list_by_account(account.id)
+    assert opening.performed_by == admin.id
+
+
+async def test_open_account_with_string_performed_by_raises_type_error(
+    bank: Bank, new_uow: UnitOfWorkFactory
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    with pytest.raises(TypeError, match=re.escape("performed_by must be a UUID, not str")):
+        await bank.open_account(
+            client.id,
+            Currency.USD,
+            usd("100.00"),
+            performed_by=str(TEST_USER_ID),  # type: ignore[arg-type]  # runtime guard
+        )
+
+    # Nothing downstream checks performed_by: without Bank's guard, the str would be stored.
+    assert await bank.list_accounts(client.id) == []
 
 
 # Transfers (CR 07). The sender is `opened_account` (Ann Smith), the receiver
@@ -957,31 +1421,33 @@ async def test_operation_on_another_account_does_not_wait_for_a_locked_account(
 
 
 async def test_transfer_moves_money_and_returns_outgoing_entry(
-    bank: Bank, opened_account: Account, opened_other_account: Account
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
 ) -> None:
-    user_id = uuid4()
-
     outgoing = await bank.transfer(
-        opened_account.id, opened_other_account.id, usd("30.00"), performed_by=user_id
+        opened_account.id, opened_other_account.id, usd("30.00"), actor=admin
     )
 
     assert outgoing.type is TransactionType.TRANSFER_OUT
     assert outgoing.account_id == opened_account.id
     assert outgoing.balance_after == usd("70.00")
-    assert outgoing.performed_by == user_id
+    assert outgoing.performed_by == admin.id
     assert outgoing.timestamp == FIXED_TIME
-    assert (await bank.get_account(opened_account.id)).balance == usd("70.00")
-    assert (await bank.get_account(opened_other_account.id)).balance == usd("130.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("70.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("130.00")
 
 
 async def test_transfer_records_double_entry_in_both_ledgers(
-    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, opened_other_account: Account
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
 ) -> None:
     outgoing = await bank.transfer(
         opened_account.id,
         opened_other_account.id,
         usd("30.00"),
-        performed_by=SYSTEM_USER_ID,
+        actor=admin,
         title="Rent",
     )
 
@@ -1055,18 +1521,19 @@ async def test_transfer_with_invalid_input_raises_and_stores_nothing(
     title: str | None,
     error: type[BankingError],
     message: str,
+    admin: User,
 ) -> None:
-    client = await bank.create_client("Ben Jones")
+    client = await add_client(bank, "Ben Jones")
     zero = Money(Decimal("0.00"), receiver_currency)
-    receiver = await bank.open_account(client.id, receiver_currency, zero)
+    receiver = await bank.open_account(
+        client.id, receiver_currency, zero, performed_by=TEST_USER_ID
+    )
 
     with pytest.raises(error, match=re.escape(message)):
-        await bank.transfer(
-            opened_account.id, receiver.id, money, performed_by=SYSTEM_USER_ID, title=title
-        )
+        await bank.transfer(opened_account.id, receiver.id, money, actor=admin, title=title)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(receiver.id)).balance == zero
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(receiver.id, actor=admin)).balance == zero
     async with new_uow() as uow:
         sender_ledger = await uow.transactions.list_by_account(opened_account.id)
         receiver_ledger = await uow.transactions.list_by_account(receiver.id)
@@ -1075,7 +1542,7 @@ async def test_transfer_with_invalid_input_raises_and_stores_nothing(
 
 
 async def test_transfer_to_same_account_raises_and_stores_nothing(
-    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
 ) -> None:
     # A hang guard: the same asyncio.Lock taken twice would wait forever (it is not reentrant).
     async with asyncio.timeout(1):
@@ -1083,11 +1550,9 @@ async def test_transfer_to_same_account_raises_and_stores_nothing(
             SameAccountTransferError,
             match=re.escape(f"Cannot transfer from account {opened_account.id} to itself"),
         ):
-            await bank.transfer(
-                opened_account.id, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
-            )
+            await bank.transfer(opened_account.id, opened_account.id, usd("10.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
     assert len(ledger) == 1
@@ -1100,17 +1565,16 @@ async def test_transfer_with_closed_account_raises_and_stores_nothing(
     opened_account: Account,
     opened_other_account: Account,
     side: str,
+    admin: User,
 ) -> None:
     closed_id = {"sender": opened_account.id, "receiver": opened_other_account.id}[side]
     await close_in_storage(new_uow, closed_id)
 
     with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed_id} is closed")):
-        await bank.transfer(
-            opened_account.id, opened_other_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
-        )
+        await bank.transfer(opened_account.id, opened_other_account.id, usd("10.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(opened_other_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         sender_ledger = await uow.transactions.list_by_account(opened_account.id)
         receiver_ledger = await uow.transactions.list_by_account(opened_other_account.id)
@@ -1119,7 +1583,7 @@ async def test_transfer_with_closed_account_raises_and_stores_nothing(
 
 @pytest.mark.parametrize("side", ["sender", "receiver"])
 async def test_transfer_with_unknown_account_raises_account_not_found(
-    bank: Bank, opened_account: Account, opened_other_account: Account, side: str
+    bank: Bank, opened_account: Account, opened_other_account: Account, side: str, admin: User
 ) -> None:
     unknown_id = uuid4()
     source, target = {
@@ -1128,24 +1592,20 @@ async def test_transfer_with_unknown_account_raises_account_not_found(
     }[side]
 
     with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
-        await bank.transfer(source, target, usd("10.00"), performed_by=SYSTEM_USER_ID)
+        await bank.transfer(source, target, usd("10.00"), actor=admin)
 
 
-@pytest.mark.parametrize("name", ["from_account_id", "to_account_id", "performed_by"])
+@pytest.mark.parametrize("name", ["from_account_id", "to_account_id"])
 async def test_transfer_with_string_id_raises_type_error(
-    bank: Bank, opened_account: Account, opened_other_account: Account, name: str
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User, name: str
 ) -> None:
-    valid = {
-        "from_account_id": opened_account.id,
-        "to_account_id": opened_other_account.id,
-        "performed_by": SYSTEM_USER_ID,
-    }
+    valid = {"from_account_id": opened_account.id, "to_account_id": opened_other_account.id}
     arguments = valid | {name: str(valid[name])}
     # Callable[..., ...] lets the test pass a str without a type: ignore.
     transfer: Callable[..., Awaitable[Transaction]] = bank.transfer
 
     with pytest.raises(TypeError, match=re.escape(f"{name} must be a UUID, not str")):
-        await transfer(money=usd("10.00"), **arguments)
+        await transfer(money=usd("10.00"), actor=admin, **arguments)
 
 
 @pytest.mark.parametrize(
@@ -1158,6 +1618,7 @@ async def test_transfer_stores_nothing_when_any_write_fails(
     opened_account: Account,
     opened_other_account: Account,
     fail_at: int,
+    admin: User,
 ) -> None:
     # The fixtures opened both accounts through `bank`, so their writes were not counted.
     writes = WriteCounter(fail_at)
@@ -1167,12 +1628,12 @@ async def test_transfer_stores_nothing_when_any_write_fails(
 
     with pytest.raises(SimulatedCrashError):
         await crashing_bank.transfer(
-            opened_account.id, opened_other_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+            opened_account.id, opened_other_account.id, usd("10.00"), actor=admin
         )
 
     # All four writes were staged in one unit of work, so a failure at any of them stores none.
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(opened_other_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         sender_ledger = await uow.transactions.list_by_account(opened_account.id)
         receiver_ledger = await uow.transactions.list_by_account(opened_other_account.id)
@@ -1189,6 +1650,7 @@ async def test_concurrent_opposite_transfers_do_not_deadlock(
     new_uow: UnitOfWorkFactory,
     opened_account: Account,
     opened_other_account: Account,
+    admin: User,
 ) -> None:
     pairs = (
         (opened_account.id, opened_other_account.id),
@@ -1199,14 +1661,14 @@ async def test_concurrent_opposite_transfers_do_not_deadlock(
     async with asyncio.timeout(1):
         await asyncio.gather(
             *(
-                racing_bank.transfer(source, target, usd("1.00"), performed_by=SYSTEM_USER_ID)
+                racing_bank.transfer(source, target, usd("1.00"), actor=admin)
                 for _ in range(50)
                 for source, target in pairs
             )
         )
 
-    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
-    assert (await bank.get_account(opened_other_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
         sender_ledger = await uow.transactions.list_by_account(opened_account.id)
     assert Counter(transaction.type for transaction in sender_ledger) == {
@@ -1229,6 +1691,7 @@ async def test_concurrent_transfers_and_deposits_lose_no_update(
     deposit_into: str,
     sender_balance: str,
     receiver_balance: str,
+    admin: User,
 ) -> None:
     deposit_id = {"sender": opened_account.id, "receiver": opened_other_account.id}[deposit_into]
 
@@ -1239,18 +1702,17 @@ async def test_concurrent_transfers_and_deposits_lose_no_update(
                     opened_account.id,
                     opened_other_account.id,
                     usd("10.00"),
-                    performed_by=SYSTEM_USER_ID,
+                    actor=admin,
                 )
                 for _ in range(10)
             ),
-            *(
-                racing_bank.deposit(deposit_id, usd("10.00"), performed_by=SYSTEM_USER_ID)
-                for _ in range(10)
-            ),
+            *(racing_bank.deposit(deposit_id, usd("10.00"), actor=admin) for _ in range(10)),
         )
 
-    assert (await bank.get_account(opened_account.id)).balance == usd(sender_balance)
-    assert (await bank.get_account(opened_other_account.id)).balance == usd(receiver_balance)
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd(sender_balance)
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd(
+        receiver_balance
+    )
 
 
 # Statements (CR 08). Range tests use `dated_bank`, whose clock moves one day per call, so each
@@ -1277,17 +1739,19 @@ def dated_bank(new_uow: UnitOfWorkFactory, stepping_clock: Clock) -> Bank:
 
 
 @pytest.fixture
-async def dated_account(dated_bank: Bank) -> Account:
+async def dated_account(dated_bank: Bank, admin: User) -> Account:
     """Ann Smith's USD account with one entry per day (only operations call the clock).
 
     Day 0: opened with 100.00; day 1: deposit 50.00; day 2: withdraw 30.00; day 3: deposit
     20.00. Balance 140.00.
     """
-    client = await dated_bank.create_client("Ann Smith")
-    account = await dated_bank.open_account(client.id, Currency.USD, usd("100.00"))
-    await dated_bank.deposit(account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
-    await dated_bank.withdraw(account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
-    await dated_bank.deposit(account.id, usd("20.00"), performed_by=SYSTEM_USER_ID)
+    client = await add_client(dated_bank, "Ann Smith")
+    account = await dated_bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    await dated_bank.deposit(account.id, usd("50.00"), actor=admin)
+    await dated_bank.withdraw(account.id, usd("30.00"), actor=admin)
+    await dated_bank.deposit(account.id, usd("20.00"), actor=admin)
     return account
 
 
@@ -1310,12 +1774,12 @@ def counting_bank(storage: InMemoryStorage, opened_units: list[InMemoryUnitOfWor
 
 
 async def test_statement_without_range_covers_full_history(
-    bank: Bank, opened_account: Account
+    bank: Bank, opened_account: Account, admin: User
 ) -> None:
-    deposit = await bank.deposit(opened_account.id, usd("50.00"), performed_by=SYSTEM_USER_ID)
-    withdrawal = await bank.withdraw(opened_account.id, usd("30.00"), performed_by=SYSTEM_USER_ID)
+    deposit = await bank.deposit(opened_account.id, usd("50.00"), actor=admin)
+    withdrawal = await bank.withdraw(opened_account.id, usd("30.00"), actor=admin)
 
-    statement = await bank.statement(opened_account.id)
+    statement = await bank.statement(opened_account.id, actor=admin)
 
     assert statement.start is None
     assert statement.end is None
@@ -1327,25 +1791,27 @@ async def test_statement_without_range_covers_full_history(
         TransactionType.WITHDRAWAL,
     ]
     assert [t.id for t in statement.transactions[1:]] == [deposit.id, withdrawal.id]
-    assert statement.closing_balance == (await bank.get_account(opened_account.id)).balance
+    assert (
+        statement.closing_balance
+        == (await bank.get_account(opened_account.id, actor=admin)).balance
+    )
 
 
 async def test_statement_contains_only_that_accounts_transactions(
-    bank: Bank, opened_account: Account, opened_other_account: Account
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
 ) -> None:
     # Ann also has an EUR account, and Ben sends her money back: neither shows in her USD view.
     eur = await bank.open_account(
-        opened_account.client_id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+        opened_account.client_id,
+        Currency.EUR,
+        Money(Decimal("50.00"), Currency.EUR),
+        performed_by=TEST_USER_ID,
     )
-    await bank.transfer(
-        opened_account.id, opened_other_account.id, usd("10.00"), performed_by=uuid4()
-    )
-    await bank.transfer(
-        opened_other_account.id, opened_account.id, usd("5.00"), performed_by=uuid4()
-    )
+    await bank.transfer(opened_account.id, opened_other_account.id, usd("10.00"), actor=admin)
+    await bank.transfer(opened_other_account.id, opened_account.id, usd("5.00"), actor=admin)
 
-    usd_statement = await bank.statement(opened_account.id)
-    eur_statement = await bank.statement(eur.id)
+    usd_statement = await bank.statement(opened_account.id, actor=admin)
+    eur_statement = await bank.statement(eur.id, actor=admin)
 
     assert {t.account_id for t in usd_statement.transactions} == {opened_account.id}
     assert [t.type for t in usd_statement.transactions] == [
@@ -1357,43 +1823,46 @@ async def test_statement_contains_only_that_accounts_transactions(
     assert eur_statement.closing_balance == Money(Decimal("50.00"), Currency.EUR)
 
 
-async def test_statement_of_unknown_account_raises_account_not_found(bank: Bank) -> None:
+async def test_statement_of_unknown_account_raises_account_not_found(
+    bank: Bank, admin: User
+) -> None:
     unknown_id = uuid4()
 
     with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
-        await bank.statement(unknown_id)
+        await bank.statement(unknown_id, actor=admin)
 
 
 async def test_statement_of_unknown_account_with_naive_bound_raises_account_not_found(
     bank: Bank,
+    admin: User,
 ) -> None:
     unknown_id = uuid4()
 
     # Naive on purpose: the account is looked up before the bounds are checked.
     with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
-        await bank.statement(unknown_id, start=datetime(2026, 1, 1))
+        await bank.statement(unknown_id, start=datetime(2026, 1, 1), actor=admin)
 
 
 async def test_statement_with_string_account_id_raises_type_error(
-    bank: Bank, opened_account: Account
+    bank: Bank, opened_account: Account, admin: User
 ) -> None:
     with pytest.raises(TypeError, match=re.escape("account_id must be a UUID, not str")):
-        await bank.statement(str(opened_account.id))  # type: ignore[arg-type]  # runtime guard
+        await bank.statement(str(opened_account.id), actor=admin)  # type: ignore[arg-type]  # runtime guard
 
 
 async def test_statement_reads_in_one_unit_of_work(
-    counting_bank: Bank, opened_units: list[InMemoryUnitOfWork], dated_account: Account
+    counting_bank: Bank, opened_units: list[InMemoryUnitOfWork], dated_account: Account, admin: User
 ) -> None:
     # With a start, so both ledger queries (period and earlier entries) run.
-    await counting_bank.statement(dated_account.id, start=day(1))
+    await counting_bank.statement(dated_account.id, start=day(1), actor=admin)
 
     assert len(opened_units) == 1
 
 
 async def test_statement_returns_account_period_balances_and_transactions_oldest_first(
-    dated_bank: Bank, dated_account: Account
+    dated_bank: Bank, dated_account: Account, admin: User
 ) -> None:
-    statement = await dated_bank.statement(dated_account.id, start=day(1))
+    statement = await dated_bank.statement(dated_account.id, start=day(1), actor=admin)
 
     assert statement.account.id == dated_account.id
     assert statement.start == day(1)
@@ -1406,9 +1875,9 @@ async def test_statement_returns_account_period_balances_and_transactions_oldest
 
 
 async def test_statement_with_range_includes_start_and_excludes_end(
-    dated_bank: Bank, dated_account: Account
+    dated_bank: Bank, dated_account: Account, admin: User
 ) -> None:
-    statement = await dated_bank.statement(dated_account.id, start=day(1), end=day(3))
+    statement = await dated_bank.statement(dated_account.id, start=day(1), end=day(3), actor=admin)
 
     # Half-open [day 1, day 3): the day 3 deposit, exactly at `end`, is left out.
     assert [t.timestamp for t in statement.transactions] == [day(1), day(2)]
@@ -1421,39 +1890,45 @@ async def test_statement_with_range_includes_start_and_excludes_end(
     ("start_day", "opening"), [(1, "100.00"), (3, "120.00")], ids=["day_1", "day_3"]
 )
 async def test_statement_opening_balance_sums_entries_before_start(
-    dated_bank: Bank, dated_account: Account, start_day: int, opening: str
+    dated_bank: Bank, dated_account: Account, start_day: int, opening: str, admin: User
 ) -> None:
-    statement = await dated_bank.statement(dated_account.id, start=day(start_day))
+    statement = await dated_bank.statement(dated_account.id, start=day(start_day), actor=admin)
 
     assert statement.opening_balance == usd(opening)
 
 
 async def test_statement_closing_equals_opening_plus_in_minus_out(
-    dated_bank: Bank, dated_account: Account
+    dated_bank: Bank, dated_account: Account, admin: User
 ) -> None:
-    partner = await dated_bank.create_client("Ben Jones")
-    partner_account = await dated_bank.open_account(partner.id, Currency.USD, usd("100.00"))
-    await dated_bank.transfer(
-        dated_account.id, partner_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+    partner = await add_client(dated_bank, "Ben Jones")
+    partner_account = await dated_bank.open_account(
+        partner.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
     )
-    await dated_bank.transfer(
-        partner_account.id, dated_account.id, usd("5.00"), performed_by=SYSTEM_USER_ID
-    )
+    await dated_bank.transfer(dated_account.id, partner_account.id, usd("10.00"), actor=admin)
+    await dated_bank.transfer(partner_account.id, dated_account.id, usd("5.00"), actor=admin)
 
-    statement = await dated_bank.statement(dated_account.id, start=day(2))
+    statement = await dated_bank.statement(dated_account.id, start=day(2), actor=admin)
 
     assert statement.closing_balance == (
         statement.opening_balance + statement.total_in - statement.total_out
     )
     # Account computes its balance on its own: this also catches a type counted the wrong way.
-    assert statement.closing_balance == (await dated_bank.get_account(dated_account.id)).balance
+    assert (
+        statement.closing_balance
+        == (await dated_bank.get_account(dated_account.id, actor=admin)).balance
+    )
 
 
-async def test_statement_stores_bounds_in_utc(dated_bank: Bank, dated_account: Account) -> None:
+async def test_statement_stores_bounds_in_utc(
+    dated_bank: Bank, dated_account: Account, admin: User
+) -> None:
     utc_plus_2 = timezone(timedelta(hours=2))
 
     statement = await dated_bank.statement(
-        dated_account.id, start=day(1).astimezone(utc_plus_2), end=day(3).astimezone(utc_plus_2)
+        dated_account.id,
+        start=day(1).astimezone(utc_plus_2),
+        end=day(3).astimezone(utc_plus_2),
+        actor=admin,
     )
 
     # The same instants, now in UTC.
@@ -1484,20 +1959,23 @@ async def test_statement_with_invalid_bounds_raises(
     end: datetime | None,
     error: type[Exception],
     message: str,
+    admin: User,
 ) -> None:
     with pytest.raises(error, match=re.escape(message)):
-        await bank.statement(opened_account.id, start=start, end=end)
+        await bank.statement(opened_account.id, start=start, end=end, actor=admin)
 
 
 # Balances report (CR 08).
 
 
 async def test_balances_report_lists_every_client_with_accounts_in_order(bank: Bank) -> None:
-    ann = await bank.create_client("Ann Smith")
-    ben = await bank.create_client("Ben Jones")  # no accounts: still in the report
-    usd_account = await bank.open_account(ann.id, Currency.USD, usd("100.00"))
+    ann = await add_client(bank, "Ann Smith")
+    ben = await add_client(bank, "Ben Jones")  # no accounts: still in the report
+    usd_account = await bank.open_account(
+        ann.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
     eur_account = await bank.open_account(
-        ann.id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+        ann.id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR), performed_by=TEST_USER_ID
     )
 
     report = await bank.balances_report()
@@ -1514,12 +1992,15 @@ async def test_balances_report_lists_every_client_with_accounts_in_order(bank: B
 
 
 async def test_balances_report_totals_balances_per_currency(
-    bank: Bank, opened_account: Account, opened_other_account: Account
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
 ) -> None:
     await bank.open_account(
-        opened_account.client_id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR)
+        opened_account.client_id,
+        Currency.EUR,
+        Money(Decimal("50.00"), Currency.EUR),
+        performed_by=TEST_USER_ID,
     )
-    await bank.deposit(opened_other_account.id, usd("25.50"), performed_by=SYSTEM_USER_ID)
+    await bank.deposit(opened_other_account.id, usd("25.50"), actor=admin)
 
     report = await bank.balances_report()
 
@@ -1540,9 +2021,9 @@ async def test_balances_report_reads_in_one_unit_of_work(
     bank: Bank, counting_bank: Bank, opened_units: list[InMemoryUnitOfWork]
 ) -> None:
     # Two clients, one with an account: one block per read would open more than one unit.
-    client = await bank.create_client("Ann Smith")
-    await bank.create_client("Ben Jones")
-    await bank.open_account(client.id, Currency.USD, usd("100.00"))
+    client = await add_client(bank, "Ann Smith")
+    await add_client(bank, "Ben Jones")
+    await bank.open_account(client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID)
 
     await counting_bank.balances_report()
 

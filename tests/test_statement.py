@@ -11,8 +11,8 @@ from banking.account import Account
 from banking.client import Client
 from banking.money import Currency, Money
 from banking.statement import Statement
-from banking.transaction import SYSTEM_USER_ID, Transaction
-from helpers import FIXED_TIME, fixed_clock, usd
+from banking.transaction import Transaction
+from helpers import FIXED_TIME, TEST_USER_ID, fixed_clock, usd
 
 LATER: datetime = FIXED_TIME + timedelta(days=31)
 """An end bound a month after FIXED_TIME: 2026-02-15 09:30:00 UTC."""
@@ -27,7 +27,7 @@ def other_client() -> Client:
 def other_account(other_client: Client) -> Account:
     """Ben Jones's USD account holding 100.00 USD: the transfer partner of ``account``."""
     other, _ = Account.open(
-        other_client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        other_client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
     )
     return other
 
@@ -42,17 +42,17 @@ def ledger(
     a statement can show is there. Only ``account``'s half of each transfer is kept.
     """
     deposit = account.deposit(
-        usd("50.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("50.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
     withdrawal = account.withdraw(
-        usd("30.00"), client=client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("30.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
     outgoing, _ = account.transfer_to(
         other_account,
         usd("10.00"),
         client=client,
         receiver_client=other_client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         title="Rent",
         clock=fixed_clock,
     )
@@ -61,7 +61,7 @@ def ledger(
         usd("5.00"),
         client=other_client,
         receiver_client=client,
-        performed_by=SYSTEM_USER_ID,
+        performed_by=TEST_USER_ID,
         title="Refund",
         clock=fixed_clock,
     )
@@ -118,7 +118,7 @@ def test_statement_with_another_accounts_transaction_raises_value_error(
     account: Account, other_account: Account, other_client: Client
 ) -> None:
     foreign = other_account.deposit(
-        usd("1.00"), client=other_client, performed_by=SYSTEM_USER_ID, clock=fixed_clock
+        usd("1.00"), client=other_client, performed_by=TEST_USER_ID, clock=fixed_clock
     )
 
     with pytest.raises(

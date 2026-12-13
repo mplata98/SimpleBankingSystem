@@ -3,8 +3,9 @@
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
 > accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
-> reports), CR 09 (API foundation, errors and client endpoints) and CR 10 (API for money
-> operations, statements and reports) are implemented; the rest is planned.
+> reports), CR 09 (API foundation, errors and client endpoints), CR 10 (API for money
+> operations, statements and reports) and CR 11 (authentication and roles) are implemented; the
+> rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -48,33 +49,39 @@ src/banking/
 ├── transaction.py           # Transaction (immutable ledger entry) + TransactionType  [sync]
 ├── statement.py             # Statement read model (one account, one period)          [sync]
 ├── report.py                # BalancesReport + ClientBalances read models             [sync]
-├── user.py                  # User: login, password hash, role                        [sync]
+├── user.py                  # User (login), Role, PasswordHash (NewType), USERNAME_PATTERN [sync]
 ├── audit.py                 # AuditEntry + AuditAction                                [sync]
 ├── repositories.py          # async Protocols: ClientRepository, AccountRepository,
-│                            #   TransactionRepository (the ledger)                    [async]
+│                            #   TransactionRepository (the ledger), UserRepository    [async]
 ├── unit_of_work.py          # UnitOfWork Protocol + UnitOfWorkFactory alias           [async]
 ├── in_memory/               # dict-backed implementations                             [async]
 │   ├── client_repository.py       # InMemoryClientRepository
 │   ├── account_repository.py      # InMemoryAccountRepository
 │   ├── transaction_repository.py  # InMemoryTransactionRepository
+│   ├── user_repository.py         # InMemoryUserRepository
 │   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
-├── bank.py                  # Bank: async service, per-account locks, clock           [async]
+├── bank.py                  # Bank: async service, per-account locks, users lock, clock [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
-    ├── main.py              # API_PREFIX, lifespan, create_app() factory, `app` for fastapi dev
-    ├── dependencies.py      # get_bank(), BankDep; later: current user, role checks
+    ├── main.py              # lifespan (settings, Bank, first admin), create_app(), `app`
+    ├── paths.py             # API_PREFIX, TOKEN_URL (no package imports: no cycles)
+    ├── settings.py          # Settings: BANKING_* environment variables (pydantic-settings)
+    ├── security.py          # Password type, Argon2 hashing (pwdlib), JWT (PyJWT), authenticate
+    ├── dependencies.py      # get_bank, get_settings, get_current_user, require_admin (+ *Dep)
     ├── errors.py            # error codes -> RFC 9457 problem responses; OpenAPI helpers
-    ├── security.py          # JWT and password hashing                          (CR 11)
     ├── idempotency.py       # Idempotency-Key handling                          (CR 12)
     ├── routes/              # one router per URL prefix
-    │   ├── clients.py       # /clients: create, list, get, rename, open an account
+    │   ├── auth.py          # /auth/token: log in (OAuth2 password flow)
+    │   ├── me.py            # /me, /me/accounts: the logged-in user
+    │   ├── clients.py       # /clients: create, list, get, rename, open an account (admin)
     │   ├── accounts.py      # /accounts: get an account, deposit, withdraw, statement
     │   ├── transfers.py     # /transfers: move money between two accounts
-    │   └── admin.py         # /admin: balances report
-    │                        #   later: auth, me
+    │   └── admin.py         # /admin: balances report (admin)
     └── schemas/             # Pydantic schemas, grouped per resource
         ├── problems.py      # ErrorCode (StrEnum), FieldError, Problem
+        ├── auth.py          # TokenOut
+        ├── users.py         # UserOut
         ├── money.py         # AmountIn (request amount text), MoneyIn, MoneyOut
-        ├── clients.py       # ClientCreate, ClientRename, ClientOut
+        ├── clients.py       # ClientCreate (with username, password), ClientRename, ClientOut
         ├── accounts.py      # AccountOpen, AccountOut
         ├── transactions.py  # TransactionOut
         ├── transfers.py     # TransferCreate
@@ -171,7 +178,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   negative one.
 - **Transaction** (frozen dataclass): `id`, `account_id`, `client_id`, `client_name` (snapshot for
   humans, kept after a rename), `type`, `amount`, `timestamp` (UTC), `balance_after`,
-  `performed_by` (user ID), optional `transfer_id` and `title`.
+  `performed_by` (the ID of the `User` who made it), optional `transfer_id` and `title`.
   Types: `DEPOSIT`, `WITHDRAWAL`, `TRANSFER_OUT`, `TRANSFER_IN`, `CLOSING_PAYOUT`. Details
   (implemented in `transaction.py`, CR 03):
   - **Frozen, slotted and `kw_only`:** immutable, with value equality and a hash; every field is
@@ -184,8 +191,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     datetimes and other zones, including zero-offset ones such as GMT or `Europe/London` in winter,
     whose offset is only *sometimes* zero. Callers with another UTC object convert with
     `.astimezone(UTC)`.
-  - Until authentication (CR 11), callers pass `SYSTEM_USER_ID` (the nil UUID, in
-    `transaction.py`) as `performed_by`.
+  - `performed_by` is always a real user's ID: `Bank` records the acting user's ID (CR 11).
 - **Transfer:** double entry: a `TRANSFER_OUT` and a `TRANSFER_IN` sharing one `transfer_id`. Same
   currency only, to any open account. Optional title, max 140 characters. Details (implemented in
   `account.py` and `bank.py`, CR 07):
@@ -197,7 +203,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     stripping or longer than `MAX_TITLE_LENGTH` (140, in `transaction.py`) raises
     `InvalidTransferTitleError`; anything other than `str` / `None` raises `TypeError`. The
     message never contains the title (free text, may hold personal data).
-  - **`Bank.transfer(from_account_id, to_account_id, money, *, performed_by, title=None)`
+  - **`Bank.transfer(from_account_id, to_account_id, money, *, actor, title=None)`
     returns only the sender's `TRANSFER_OUT`.** It carries the `transfer_id`; the `TRANSFER_IN`
     holds the receiver's balance and name, which the sender must not see, so it stays in the
     ledger. `POST /transfers` returns the same entry (CR 10): its `transfer_id` is "the transfer
@@ -205,7 +211,7 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
 - **Statement:** per account, optional date range, opening balance, transactions oldest first,
   totals in and out, closing balance. There is no combined cross-currency statement. Details
   (implemented in `statement.py` and `bank.py`, CR 08):
-  - **`await bank.statement(account_id, *, start=None, end=None)`**, bounds keyword-only. The
+  - **`await bank.statement(account_id, *, actor, start=None, end=None)`**, keyword-only. The
     period is the ledger query's: timezone-aware `datetime`s in any zone, half-open
     `[start, end)`, so consecutive periods never overlap. The `Statement` stores the bounds
     converted to UTC (`tzinfo is UTC`, like `Transaction`). The API takes datetimes too, not
@@ -222,7 +228,8 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - **Opening balance** = the sum of the `signed_amount`s of the entries before `start` (a second
     ledger query with `end=start`); zero without a `start`. `[beginning, start)` and
     `[start, end)` tile the ledger, so an entry exactly at `start` is counted once.
-  - **Check order:** ID guard, account lookup (`AccountNotFoundError`), then the bounds (checked
+  - **Check order:** ID and actor guards, account lookup and the actor's access (both
+    `AccountNotFoundError`, CR 11), then the bounds (checked
     by the period query, which runs first so errors name the right bound). Bad bounds raise
     `TypeError` / `ValueError`: programming errors at this level. The API rejects every bad
     bound with `422 validation_error` before `Bank` is called (CR 10): a naive bound, `from`
@@ -241,6 +248,24 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   `dict[Currency, Money]` of the currencies held (an account at 0.00 counts), in `Currency`
   declaration order, built with `defaultdict(Decimal)`; there is no grand total (no exchange).
   Closed clients and accounts (CR 14) will be included too.
+- **User** (CR 11, `user.py`): a login. Details:
+  - **A plain class with `__slots__`**, an entity like `Client`. `id`, `username`,
+    `password_hash`, `role` and `client_id` are `Final`; `is_active` is a plain attribute (CR 14
+    disables the login of a closed client). Every constructor argument is keyword-only:
+    `username` and `password_hash` are both `str` at runtime and easy to swap.
+  - **`role`** is a `Role` `StrEnum`, `ADMIN` or `CUSTOMER`. A customer must have a `client_id`
+    and an admin must not (`ValueError`).
+  - **Usernames:** 3 to 32 ASCII characters from `A-Z a-z 0-9 . _ -`, starting with a letter or
+    digit, checked with `USERNAME_PATTERN.fullmatch` *before* lowercasing (so look-alikes such as
+    the Kelvin sign `K`, which `.lower()` turns into an ASCII `k`, are rejected), then stored in
+    lower case: usernames are case-insensitive. A rule break raises `InvalidUsernameError`, whose
+    message never contains the username.
+  - **`password_hash`** is a `PasswordHash`, a `typing.NewType` over `str`: free at runtime, but
+    mypy rejects a plain `str` (such as a password) where a hash is expected. The plain password
+    never reaches the domain: the API hashes it (Argon2id) first. Neither `__repr__` nor
+    `__str__` shows the hash.
+  - **`can_operate(account)`** is the access rule: an active admin may operate any account, an
+    active customer only their own (`account.client_id == self.client_id`), an inactive user none.
 - **Time** comes from an injectable `clock: Callable[[], datetime]` (the `Clock` type alias in
   `transaction.py`), so tests use a fixed time. The clock is **passed to each operation**
   (`clock=`, default `utc_now`), not stored on the account: repositories copy accounts (CR 04) and
@@ -273,7 +298,7 @@ HTTP ─▶ FastAPI routes (api/) ──await──▶ Bank (async service, lock
 Details (implemented in `bank.py`, CR 05):
 
 - **Constructor and composition root.** `Bank(*, new_uow: UnitOfWorkFactory, clock: Clock = utc_now)`,
-  keyword-only. The composition root (a test fixture now, CR 09's `lifespan` later) builds it:
+  keyword-only. The composition root (a test fixture, or the API's `lifespan`) builds it:
   `storage = InMemoryStorage()` and `Bank(new_uow=lambda: InMemoryUnitOfWork(storage))`. `Bank`
   never imports `banking.in_memory`.
 - **One unit of work per method, reads included.** Every method is a single
@@ -288,16 +313,39 @@ Details (implemented in `bank.py`, CR 05):
 - **ID type guards.** A `client_id` / `account_id` that is not a `UUID` raises
   `TypeError("client_id must be a UUID, not str")` before a unit of work opens (otherwise a string
   ID would give a misleading "not found"). Names, currencies and money are checked by `Client`
-  and `Account`, not repeated in `Bank`. `deposit` and `withdraw` (CR 06) also guard
-  `performed_by`, because nothing downstream checks it (a `str` would end up in the ledger). The
-  guards run before the account's lock is taken, so the lock registry is only ever keyed by
-  `UUID`s.
+  and `Account`, not repeated in `Bank`. `open_account` also guards `performed_by`, and the
+  account methods guard `actor` (`TypeError("actor must be a User, not UUID")`), because nothing
+  downstream checks them (a `str` would end up in the ledger). The guards run before the
+  account's lock is taken, so the lock registry is only ever keyed by `UUID`s.
 - **Check order:** ID guard, then the storage lookup (`...NotFoundError`), then domain validation.
   So `open_account` with an unknown client raises `ClientNotFoundError` even if the currency or
   initial balance is also wrong. `create_client` validates the name before opening a unit of work.
 - **`list_accounts` checks the client:** an unknown client raises `ClientNotFoundError`; a client
   without accounts gives `[]`.
-- **`performed_by`:** the opening deposit uses `SYSTEM_USER_ID` until CR 11 adds logged-in users.
+- **Who acts (CR 11).** `get_account`, `deposit`, `withdraw`, `transfer` and `statement` take a
+  required keyword-only **`actor: User`**: `Bank` checks the actor may operate the account and
+  records `actor.id` as `performed_by`, from one argument, so a caller can't authorize one user
+  and record another. `open_account` takes a required keyword-only **`performed_by: UUID`** (the
+  admin who opens it, recorded on the opening `DEPOSIT`). `create_client` and `rename_client`
+  record nothing about who acted until CR 13's audit log.
+- **Ownership: "not yours" is "not found", in one place.** The module-level
+  `_require_access(actor, account)` raises `AccountNotFoundError(account.id)`, the exact
+  exception and message of an unknown ID, unless `actor.can_operate(account)`. `get_account` and
+  `statement` call it right after their lookup; the money methods call it inside
+  `_require_accessible` before any lock (see [Concurrency](#concurrency)). `Bank` never checks
+  *roles* for its admin methods (`create_client`, `rename_client`, `open_account`,
+  `list_clients`, `get_client`, `balances_report`): the API guards their endpoints with
+  `require_admin`.
+- **Users (CR 11).** `create_client(name, *, username, password_hash)` builds the `Client` (name
+  checked first) and its customer `User`, and stores both in **one** unit of work: a taken
+  username (`UsernameTakenError`) stores no client either. `create_admin(username,
+  password_hash)` stores an admin (the lifespan creates the first one). `get_user(user_id)` and
+  `get_user_by_username(username)`; the latter applies `USERNAME_PATTERN` first and only ever
+  raises `UserNotFoundError` (or `TypeError`), so a malformed or look-alike name is simply "not
+  found", lowercases, then looks up. **Every user creation holds `self._users_lock`** (one
+  `asyncio.Lock`) around its unit of work including the commit: unique usernames are a
+  read-check-write across the whole user store, and a lock protects an invariant, not one
+  method, so every writer takes it.
 - **`open_account` and `rename_client` take no lock.** Opening an account creates a new account
   no other task can reference yet. A rename changes a client, not an account, and a deposit only
   *reads* the client (for the name snapshot), so a rename racing a deposit gives it either the old
@@ -320,7 +368,8 @@ here. Its value in this project is learning the patterns in a codebase small eno
 
 - Repositories: clients, accounts, **transactions (the ledger)**, users, idempotency keys, audit log.
   CR 04 adds the first three as async `Protocol`s in `repositories.py`, with dict-backed
-  implementations in `in_memory/`. Users, idempotency keys and audit come with CR 11 to 13.
+  implementations in `in_memory/`; CR 11 adds users. Idempotency keys and audit come with CR 12
+  and 13.
 - The ledger is **append-only**: no updates or deletes, ever. Transactions are linked to accounts
   by ID, and are not an attribute of `Account`.
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
@@ -332,7 +381,7 @@ here. Its value in this project is learning the patterns in a codebase small eno
 Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
 
 - **The unit of work owns the repositories.** Code reaches storage only as `uow.clients`,
-  `uow.accounts` and `uow.transactions`, inside an `async with uow:` block; outside a block the
+  `uow.accounts`, `uow.transactions` and `uow.users` (CR 11), inside an `async with uow:` block; outside a block the
   properties raise `RuntimeError`. So no write can bypass a unit of work.
 - **One unit of work per operation.** `Bank` (CR 05) receives a `UnitOfWorkFactory`
   (`Callable[[], UnitOfWork]`) and a clock, and calls `async with self._new_uow() as uow:` in every
@@ -361,8 +410,13 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
 - **Last commit wins.** The unit of work doesn't detect two blocks updating the same account;
   CR 06's per-account lock prevents that lost update: it encloses the whole block, including
   its exit.
+- **Users (CR 11):** `UserRepository` has `add`, `get` and `get_by_username` (an exact match;
+  `Bank` lowercases), and no `update` yet (CR 14 adds it). `add` raises `UsernameTakenError` if
+  another user, committed or staged in the same block, has the username; the check scans every
+  user (O(n), fine in memory; a database would use a unique index). Users are deep-copied like
+  clients.
 - `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
-  names are personal data).
+  names and usernames are personal data).
 
 ## Concurrency
 
@@ -379,30 +433,35 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
 
 Details (implemented in `bank.py`, CR 06 and CR 07):
 
-- **`deposit` / `withdraw`** take `(account_id, money, *, performed_by)` and return the
-  `Transaction`. `performed_by` is keyword-only and required: both IDs are `UUID`s, so a
-  positional swap would type-check and write the wrong user into the ledger, and with no default
-  CR 11 can't forget to pass the logged-in user. Both share one private helper,
-  `_change_balance`, which receives the unbound `Account.deposit` / `Account.withdraw`.
+- **`deposit` / `withdraw`** take `(account_id, money, *, actor)` and return the
+  `Transaction`. `actor` is keyword-only and required: with no default, no route can forget to
+  pass the logged-in user (CR 06's `performed_by: UUID` became `actor: User` in CR 11). Both
+  share one private helper, `_change_balance`, which receives the unbound `Account.deposit` /
+  `Account.withdraw`.
 - **Lock registry.** `self._locks = defaultdict(asyncio.Lock)`, read through `_lock_for(account_id)`.
   A lock is created the first time an account ID is used (no `await` between the lookup and the
   insert, so two tasks can't both create one) and is never removed: removing a lock that a
   waiting task still holds would let two tasks into the "same" critical section.
-- **Existence check before locking (CR 10).** HTTP callers can send any `UUID`, and a lock for
-  an unknown ID would stay in the registry for good. So `_require_accounts_exist(*account_ids)`
-  looks the accounts up in its own short, read-only unit of work *before* any lock is taken
-  (`_change_balance` and `transfer`, after the same-account check). The registry is then bounded
-  by the number of accounts. **Two units of work, not one wrapped around the lock:** with a
+- **Existence and ownership check before locking (CR 10, CR 11).** HTTP callers can send any
+  `UUID`, and a lock for an unknown ID would stay in the registry for good. So
+  `_require_accessible(actor, account_id, *, receiver_id=None)` looks the account up and checks
+  the actor may operate it (`_require_access`), then checks a transfer's receiver exists, in its
+  own short, read-only unit of work *before* any lock is taken (`_change_balance` and
+  `transfer`, after the same-account check). A foreign ID is rejected there too, so probing
+  other customers' IDs never creates a lock. The registry is then bounded by the number of
+  accounts. **Two units of work, not one wrapped around the lock:** with a
   database at snapshot isolation (`REPEATABLE READ`), the snapshot starts at the first read,
   *before* the lock wait, so the locked section would read a stale balance: a lost update. So the
   shape is a short read-only unit, then the lock, then a fresh unit inside it. This check-then-act
-  is only safe because the fact it checks can never become false: accounts are never deleted (CR
-  14 closes, CR 15 anonymises, both keep the ID). The lookups inside the locked block stay: they
-  load the copies that get changed.
+  is only safe because the facts it checks can never become false: accounts are never deleted (CR
+  14 closes, CR 15 anonymises, both keep the ID), and an account's `client_id` is `Final`, so its
+  owner never changes. The lookups inside the locked block stay: they load the copies that get
+  changed.
 - **The lock encloses the commit.** One `async with (self._lock_for(account_id), self._new_uow() as uow):`.
   Managers are exited in reverse order, so the unit of work commits before the lock is released;
   the other way round, the next waiter could read the balance before this change is committed.
-- **Check order:** ID guards, the existence check (`AccountNotFoundError`), then the lock, the
+- **Check order:** ID and actor guards, the existence and ownership check
+  (`AccountNotFoundError`), then the lock, the
   unit of work, the account lookup, the owner lookup, and the domain checks. So an unknown
   account is reported before invalid money.
 - **The owner is loaded for every operation**, so the transaction records the client's current
@@ -419,10 +478,10 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   `SameAccountTransferError`), because the same non-reentrant lock taken twice would hang. Then
   `first, second = sorted((from_account_id, to_account_id))` and one
   `async with (self._lock_for(first), self._lock_for(second), self._new_uow() as uow):`, so both
-  locks enclose the commit. Check order: ID guards, same account, existence check (sender, then
-  receiver), locks, unit of work, sender lookup, receiver lookup, owner lookups, domain checks
-  (an unknown sender is reported before an unknown receiver, both before invalid money or
-  title).
+  locks enclose the commit. Check order: ID guards, actor guard, same account, sender exists
+  and the actor may operate it, receiver exists (any account may receive), locks, unit of work,
+  sender lookup, receiver lookup, owner lookups, domain checks (an unknown or foreign sender is
+  reported before an unknown receiver, both before invalid money or title).
 - **Why sorted order prevents deadlock.** A deadlock needs a cycle: T1 holds A and waits for B
   while T2 holds B and waits for A. When every transfer takes the smaller `UUID` first, a task
   waiting for the larger lock already holds the smaller one, so nobody can hold the larger lock
@@ -430,6 +489,10 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   uses the same one; `UUID`s are orderable, so `sorted()` is the whole implementation.
 - **All four writes in one unit of work.** Both balance updates and both ledger entries are
   staged in one block and applied in one commit, so a failure at any of them stores nothing.
+- **The users lock (CR 11).** `create_client` and `create_admin` both hold `self._users_lock`
+  around their unit of work, including the commit, so two concurrent creations of the same
+  username can't both pass the uniqueness check. User creation is rare, so serialising it costs
+  nothing.
 - **Testing the race.** The in-memory repositories never suspend, so concurrent operations
   through them run one after the other and a race test would pass without a lock. The tests inject
   a `YieldingUnitOfWork` that does `await asyncio.sleep(0)` before committing, where a database
@@ -444,11 +507,56 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   accounts only**, and may transfer *to* any open account.
 - Another customer's account returns **404, exactly like a non-existent one**, so account IDs can't be probed.
 - The first admin and the JWT secret come from environment variables. Secrets are never committed.
-- `performed_by` on every transaction is the user from the token. Before auth exists (until CR 11),
-  a fixed "system" user ID is used.
+- `performed_by` on every transaction is the user from the token.
 - **Idempotency:** deposit, withdrawal and transfer **require** an `Idempotency-Key` header. A
   retry with the same key and body returns the first response without moving money again. The
   same key with a different body returns 422. Keys are per user and kept for 24 h.
+
+### Details (implemented, CR 11)
+
+- **Authentication vs authorization.** Authentication ("who are you?") is at the edge:
+  `get_current_user` (in `api/dependencies.py`) reads the bearer token, decodes it and loads the
+  user. Authorization ("may you do this?") is **split by kind**: *role* checks are FastAPI
+  dependencies on the routers (`APIRouter(dependencies=[Depends(require_admin)])` on `/clients`
+  and `/admin`, so a route added later can't forget the check); *ownership* checks are in
+  `Bank` (`_require_access`), because they need the account, which `Bank` loads anyway, and so
+  "not yours" and "not found" are one code path, tested without HTTP.
+- **Login** is `POST /api/v1/auth/token` with the OAuth2 password form (`username`,
+  `password`). `authenticate` looks the user up, verifies the password with Argon2id (pwdlib)
+  in a worker thread (`asyncio.to_thread`: about 33 ms of CPU on purpose), and only then looks
+  at `is_active`. An unknown, malformed or look-alike username, a wrong password and an inactive
+  user all give the same `401` with `Incorrect username or password`. For an unknown username
+  the password is still verified against a **dummy hash** (computed at startup by `warm_up()`),
+  so the response time doesn't reveal which usernames exist either.
+- **The token** is an HS256 JWT signed with `BANKING_JWT_SECRET_KEY`, with only `sub` (the user
+  ID as a string), `iat` and `exp` (default 30 minutes, `BANKING_ACCESS_TOKEN_MINUTES`). All three
+  are required on decode, and the algorithm list is pinned to `["HS256"]`, never read from the
+  token, which stops `alg: none` and algorithm-confusion tokens. The token holds **no role**:
+  the user is loaded on every request, so a deactivation or role change applies at once. The
+  response is `{"access_token", "token_type": "bearer", "expires_in": 1800}` with
+  `Cache-Control: no-store`.
+- **Every 401** is `not_authenticated` with `WWW-Authenticate: Bearer` (one row in
+  `PROBLEM_HEADERS`): a missing, malformed, wrongly signed or expired token, an unknown or
+  inactive token user, and a failed login. `OAuth2PasswordBearer(auto_error=False)` returns
+  `None` for a missing header, so FastAPI's own `HTTPException(401)` never appears. A customer
+  on an admin endpoint gets `403 forbidden`.
+- **Passwords:** 15 to 128 characters, no composition rules (NIST SP 800-63B-4), checked only at
+  the API edge by the `Password` type (a `SecretStr`, masked in `repr`). `POST /clients` takes
+  `username` and `password` and hashes the password in a worker thread before calling `Bank`.
+- **What a transfer reveals about a receiver.** A customer may transfer to *any* open account. An
+  unknown receiver is `404 account_not_found`, a closed one `409 account_closed`, one in another
+  currency `422 currency_mismatch`. That is accepted on purpose (real banks do the same): the
+  sender must learn why a transfer failed, and only someone who already knows the random
+  receiver ID learns it. Sender, statement and account reads never reveal another customer's
+  account.
+- **Settings** (`api/settings.py`, pydantic-settings) are read in the lifespan, never at import:
+  `BANKING_JWT_SECRET_KEY` (required, at least 32 characters), `BANKING_ADMIN_USERNAME`
+  (default `admin`; the username rules, checked with `User`'s own `normalize_username`),
+  `BANKING_ADMIN_PASSWORD` (required, the password rules),
+  `BANKING_ACCESS_TOKEN_MINUTES` (default 30, 1 to 1440), from the environment or a git-ignored
+  `.env`. A missing or invalid value stops startup with a `ValidationError` whose text hides the
+  input (`hide_input_in_errors=True`). How to set them up: [development.md](development.md).
+- **Single instance:** unique usernames rely on `Bank`'s users lock, like the account locks.
 
 ## Closing clients and accounts
 
@@ -469,16 +577,17 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
 - **Thin routes:** each route validates input via a Pydantic schema, makes one `await` call on
   `Bank`, and returns a response schema. No business rules in `api/`.
 - **Schemas separate from domain classes.** Domain and service modules never import FastAPI or Pydantic.
-- **Dependency injection:** routes get the `Bank` through `Depends(get_bank)`. The instance is
-  created in the app's `lifespan`.
+- **Dependency injection:** routes get the `Bank` through `Depends(get_bank)`, the settings
+  through `get_settings` and the logged-in user through `get_current_user` / `require_admin`
+  (CR 11). The `Bank` and the settings are created in the app's `lifespan`.
 - **Money in JSON is always a string** (`"100.50"`), never a JSON number, because JavaScript clients
   parse numbers as floats.
 - All routes are under **`/api/v1`**.
 
 | Who | Method | Path | Purpose |
 | --- | --- | --- | --- |
-| all | `POST` | `/auth/token` | log in, get a JWT |
-| all | `GET` | `/me`, `/me/accounts` | my profile and accounts |
+| anyone | `POST` | `/auth/token` | log in, get a JWT |
+| logged in | `GET` | `/me`, `/me/accounts` | my profile and accounts (`[]` for an admin) |
 | admin | `POST` / `GET` | `/clients` | create a client (with its login) / list clients |
 | admin | `GET` / `PATCH` | `/clients/{id}` | get / rename a client |
 | admin | `POST` | `/clients/{id}/accounts` | open an account (currency, initial balance) |
@@ -495,8 +604,9 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
 ### Details (implemented in `api/`, CR 09)
 
 - **Composition root:** the `lifespan` in `main.py` creates one `InMemoryStorage` and one `Bank`
-  at startup and stores the `Bank` on `app.state`; `get_bank` reads it from there. Tests build a
-  fresh app with `create_app()` and override `get_bank` with their own `Bank`.
+  at startup and stores the `Bank` on `app.state`; `get_bank` reads it from there. Since CR 11 it
+  also reads the `Settings`, creates the first admin and warms up the dummy hash. Tests build a
+  fresh app with `create_app()` and override `get_bank` and `get_settings` with their own.
 - **Docs stay at the root:** `/docs` and `/openapi.json` are not under `/api/v1`; every API route is.
 - **Request schemas forbid unknown fields** (`extra="forbid"`), so a misspelled field is a 422
   instead of being silently ignored.
@@ -516,12 +626,12 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
   `from_account_id`, `to_account_id` and an optional `title`) and answer `201` with a
   `TransactionOut`: the entry the request wrote on the account acted on. For a transfer that is
   the sender's `TRANSFER_OUT`, whose `transfer_id` is also on the receiver's `TRANSFER_IN`.
-  There is no `Location` header (no `GET /transactions/{id}`). Until CR 11, every operation is
-  performed by `SYSTEM_USER_ID`.
+  There is no `Location` header (no `GET /transactions/{id}`). Every operation is performed by
+  the logged-in user (CR 11).
 - **`TransactionOut`** has `id`, `account_id`, `type`, `amount`, `balance_after`, `timestamp`
   (UTC, written with a trailing `Z`), `transfer_id` and `title` (both always present, `null`
   when unset). Left out on purpose: `client_name` (personal data, CR 15), `client_id` (on the
-  account) and `performed_by` (admin user IDs from CR 11). Adding a field later is safe;
+  account) and `performed_by` (user IDs, CR 11). Adding a field later is safe;
   removing one breaks clients.
 - **Statement query:** `GET /accounts/{id}/statement?from=&to=` reads the `StatementQuery`
   model (`Annotated[StatementQuery, Query()]`). Both bounds are optional, timezone-aware ISO
@@ -533,12 +643,14 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
   `opening_balance`, `transactions` (oldest first), `total_in`, `total_out`, `closing_balance`.
   The period fields are `start` / `end`, like the domain: `from` is a Python keyword, so a
   response field of that name would need an alias.
-- **Balances report** (`GET /admin/balances`, open until CR 11): `{"clients": [{"client":
+- **Balances report** (`GET /admin/balances`, admins only since CR 11): `{"clients": [{"client":
   ClientOut, "accounts": [AccountOut, ...]}, ...], "totals": {"USD": MoneyOut, ...}}`. Clients
   in creation order, accounts in opening order, totals keyed by currency in `Currency` order;
   an empty bank gives `{"clients": [], "totals": {}}`.
-- **HTTP check order:** FastAPI validates first (`validation_error`), then the route's
-  `Money.parse`, then `Bank`'s own order. So `"10.001"` sent to an unknown account is
+- **HTTP check order:** a body that isn't JSON (`validation_error`), then (CR 11) the token
+  (`401`) and the role (`403`), then FastAPI's validation (`validation_error`), then the route's
+  `Money.parse`, then `Bank`'s own order. So a customer posting an invalid body to an admin
+  endpoint gets a 403, never the schema's 422. So `"10.001"` sent to an unknown account is
   `422 invalid_amount`, while `"-5.00"` (which parses) sent to an unknown account is
   `404 account_not_found`. A transfer to the same unknown account twice is
   `422 same_account_transfer`.
@@ -567,8 +679,8 @@ status's standard meaning next to what each of our codes means. Mapping happens 
 | 403 | customer calling an admin endpoint | `forbidden` |
 | 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found` |
 | 405 | wrong HTTP method for an existing path | `method_not_allowed` |
-| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `account_not_empty`, `client_not_closed` |
-| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
+| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `account_not_empty`, `client_not_closed` |
+| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `invalid_username`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
 | 500 | unexpected bug (details only in the server log) | `internal_error` |
 | other | any other framework HTTP error, keeping its status | `http_error` |
 
@@ -587,6 +699,12 @@ BankingError
 ├── ClientNotFoundError / AccountNotFoundError
 ├── AccountClosedError         # operation on a closed account
 ├── SameAccountTransferError   # transfer from an account to itself
+├── InvalidUsernameError       # username breaks the rules (CR 11)
+├── UsernameTakenError         # username already used, case-insensitively (CR 11)
+├── UserNotFoundError          # unknown user ID or username (CR 11)
+├── AuthenticationError        # who you are can't be established: 401 (CR 11, raised in api/)
+├── PermissionDeniedError      # role too low: 403 (CR 11, raised in api/; not the OSError
+│                              #   builtin PermissionError)
 └── (closing-related errors)   # account not empty, client not closed, already closed
 ```
 
@@ -627,6 +745,11 @@ a separate Django project) is also out of scope for now.
 | Injectable clock | Deterministic tests without patching `datetime`. |
 | OAuth2 password flow + JWT, ADMIN/CUSTOMER | Standard FastAPI security; teaches authentication vs authorisation. |
 | "Not yours" == "not found" (404) | Doesn't reveal which account IDs exist. |
+| Role checks as router dependencies, ownership checks in `Bank` (CR 11) | A role belongs to the endpoint, and a router-level dependency guards routes added later; ownership needs the account, and one `_require_access` keeps "not yours" and "not found" one code path, checked before any lock. |
+| `actor: User` instead of `performed_by: UUID` on the account methods (CR 11) | One argument both authorizes and records, so a route can't check one user and record another. |
+| `PasswordHash` as a `NewType` (CR 11) | Free at runtime, but mypy rejects a plain password where a hash is expected; the domain never sees a password. |
+| Argon2 hashing in a worker thread (CR 11) | Hashing is slow on purpose; `asyncio.to_thread` keeps the event loop serving other requests. |
+| Token holds only the user ID; user re-read per request (CR 11) | Deactivation and role changes apply at once, without the revocation list the CR puts out of scope. |
 | RFC 9457 problem details with a `code` | Industry standard, consistent errors; the `code` explains why. |
 | Money as JSON strings | Avoids float rounding in clients. |
 | Required Idempotency-Key on money POSTs | Retries never move money twice. |

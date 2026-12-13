@@ -6,7 +6,7 @@ import httpx
 
 from banking.bank import Bank
 from banking.money import Currency, Money
-from helpers import usd
+from helpers import TEST_USER_ID, add_client, usd
 
 
 async def test_balances_without_clients_returns_an_empty_report(api: httpx.AsyncClient) -> None:
@@ -19,11 +19,15 @@ async def test_balances_without_clients_returns_an_empty_report(api: httpx.Async
 async def test_balances_returns_every_client_with_accounts_and_totals(
     api: httpx.AsyncClient, bank: Bank
 ) -> None:
-    ann = await bank.create_client("Ann Smith")
+    ann = await add_client(bank, "Ann Smith")
     # EUR opened first: the totals still come in Currency order (USD before EUR).
-    eur = await bank.open_account(ann.id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR))
-    usd_account = await bank.open_account(ann.id, Currency.USD, usd("100.00"))
-    ben = await bank.create_client("Ben Jones")  # no accounts
+    eur = await bank.open_account(
+        ann.id, Currency.EUR, Money(Decimal("50.00"), Currency.EUR), performed_by=TEST_USER_ID
+    )
+    usd_account = await bank.open_account(
+        ann.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    ben = await add_client(bank, "Ben Jones")  # no accounts
 
     response = await api.get("/api/v1/admin/balances")
 

@@ -22,12 +22,51 @@ recommended extensions when prompted.
 | `ruff format .` | Auto-format the code |
 | `mypy` | Static type checking (strict mode) |
 | `pip-audit --skip-editable` | Check installed dependencies for known vulnerabilities |
-| `pre-commit run --all-files` | Run the git hooks (gitleaks secret scan) by hand |
+| `pre-commit run --all-files` | Run the git hooks by hand. The gitleaks hook scans **staged** changes only: `git add` first, or scan the working tree as below |
+| `git ls-files -co --exclude-standard -z \| xargs -0 -n1 gitleaks dir --config .gitleaks.toml --redact --no-banner --log-level warn` | Scan every file git would commit, staged or not ([details](#secret-scanning-gitleaks)) |
 | `python scripts/release_guard.py` | Check nothing asks for 1.0.0 before all v1.0.0 CRs are done ([guard](#the-100-guard)) |
-| `fastapi dev src/banking/api/main.py` | Run the API with auto-reload; docs at `/docs` |
+| `fastapi dev src/banking/api/main.py` | Run the API with auto-reload; docs at `/docs` (needs the [configuration](#configuration) below) |
 
 `pytest --cov=banking`, `ruff check .`, `ruff format .` and `mypy` must all pass before a change is
 considered done. CI runs the same commands, so if they pass locally they should pass on GitHub.
+
+## Configuration
+
+The API reads its configuration from `BANKING_*` environment variables when it starts (CR 11;
+the code is `src/banking/api/settings.py`). The tests don't need any of them: they build their
+own settings.
+
+| Variable | Required | What it is |
+| --- | --- | --- |
+| `BANKING_JWT_SECRET_KEY` | yes | The key that signs login tokens. At least 32 characters; generate a random one. |
+| `BANKING_ADMIN_PASSWORD` | yes | The password of the first admin, created at every start. 15 to 128 characters. |
+| `BANKING_ADMIN_USERNAME` | no (default `admin`) | The first admin's username: 3 to 32 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit; stored in lower case. |
+| `BANKING_ACCESS_TOKEN_MINUTES` | no (default `30`) | How long a login token is valid, 1 to 1440 minutes. |
+
+Locally, put them in a `.env` file in the project root. `.env` is in `.gitignore`: **never
+commit it**, and never put a real key or password anywhere else in the repository. Generate the
+key with:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+A `.env` then looks like this (placeholders: use your own values):
+
+```bash
+BANKING_JWT_SECRET_KEY=<your-generated-key>
+BANKING_ADMIN_PASSWORD=<a-password-of-15-or-more-characters>
+```
+
+Variables exported in the shell take precedence over `.env`. If a required variable is missing,
+or any variable is invalid (including an admin username that breaks the username rules), the
+server stops at startup with a `ValidationError` naming the field, for example
+`admin_username` for `BANKING_ADMIN_USERNAME` (it never prints the value).
+
+**Logging in at `/docs`:** start the server, open `http://127.0.0.1:8000/docs`, click
+**Authorize**, and enter the admin's username and password. `/docs` then sends the token with
+every request. As the admin, create a client with a `username` and `password` (`POST
+/api/v1/clients`); log out and in again as that customer to try the customer's view.
 
 ## Continuous integration (GitHub Actions)
 
@@ -94,6 +133,31 @@ Why *pre*-commit and not *post*-commit: a post-commit hook runs after the commit
 could only warn while the secret is already in history (and one push away from GitHub). A
 pre-commit hook stops it before it is recorded. Removing a secret from history later means
 rewriting history *and* rotating the secret, so blocking early is far cheaper.
+
+**Scanning before you stage.** The hook runs `gitleaks git --pre-commit --staged`, so it sees
+only what is staged, and `pre-commit run --all-files` does not change that: on a branch with
+nothing staged it passes without looking at anything. To check the working tree, for example
+before asking for a commit approval, scan every file git would commit:
+
+```bash
+git ls-files --cached --others --exclude-standard -z \
+  | xargs -0 -n1 gitleaks dir --config .gitleaks.toml --redact --no-banner --log-level warn
+```
+
+It prints nothing when the tree is clean; a finding prints the rule and file and makes the
+command exit non-zero. Two details make it look this way:
+
+- `gitleaks dir` takes **one** path, so `xargs -n1` runs it once per file (about 5 seconds for
+  the whole repo).
+- `gitleaks dir` does **not** read `.gitignore`. `gitleaks dir .` would also scan `.venv/` and
+  `__pycache__/`, which contain your local paths and always report findings that will never be
+  committed. `git ls-files --cached --others --exclude-standard` lists exactly the tracked files
+  plus the new, not-ignored ones.
+
+This needs a `gitleaks` binary on your `PATH` (see
+[installing gitleaks](https://github.com/gitleaks/gitleaks#installing)); the copy pre-commit
+builds for the hook lives in pre-commit's cache and is not on `PATH`. The alternative is to stage
+everything (`git add -A`) and run `pre-commit run --all-files`.
 
 If the hook blocks a commit: remove the value from the file (use an environment variable or a
 placeholder), `git add` it again and commit. Don't bypass it with `--no-verify`. If it's a false

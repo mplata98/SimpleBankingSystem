@@ -1,11 +1,15 @@
-"""Routes under /accounts: get an account, deposit, withdraw and read its statement."""
+"""Routes under /accounts: get an account, deposit, withdraw and read its statement.
+
+Open to every logged-in user. Bank checks that the user may operate the account (an admin
+any, a customer only their own); "not yours" is the same 404 as "not found".
+"""
 
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, status
 
-from banking.api.dependencies import BankDep
+from banking.api.dependencies import BankDep, CurrentUserDep
 from banking.api.errors import problem_responses
 from banking.api.schemas.accounts import AccountOut
 from banking.api.schemas.money import MoneyIn
@@ -13,23 +17,26 @@ from banking.api.schemas.problems import ErrorCode
 from banking.api.schemas.statements import StatementOut, StatementQuery
 from banking.api.schemas.transactions import TransactionOut
 from banking.money import Money
-from banking.transaction import SYSTEM_USER_ID
 
-router = APIRouter(prefix="/accounts", tags=["accounts"])
+router = APIRouter(
+    prefix="/accounts",
+    tags=["accounts"],
+    responses=problem_responses(ErrorCode.NOT_AUTHENTICATED),  # every route needs a token
+)
 
 
 @router.get(
     "/{account_id}",
     responses=problem_responses(ErrorCode.ACCOUNT_NOT_FOUND, ErrorCode.VALIDATION_ERROR),
 )
-async def get_account(account_id: UUID, bank: BankDep) -> AccountOut:
+async def get_account(account_id: UUID, bank: BankDep, user: CurrentUserDep) -> AccountOut:
     """Return one account with its balance."""
-    return AccountOut.from_domain(await bank.get_account(account_id))
+    return AccountOut.from_domain(await bank.get_account(account_id, actor=user))
 
 
 # Money routes parse the amount with Money.parse (input conversion, as in open_account), so a
-# malformed amount is a 422 before the account is looked up. Until CR 11 adds logged-in users,
-# the system user performs every operation.
+# malformed amount is a 422 before the account is looked up. The logged-in user is the actor:
+# Bank checks their access and records their ID as performed_by.
 
 
 @router.post(
@@ -43,10 +50,12 @@ async def get_account(account_id: UUID, bank: BankDep) -> AccountOut:
         ErrorCode.VALIDATION_ERROR,
     ),
 )
-async def deposit(account_id: UUID, body: MoneyIn, bank: BankDep) -> TransactionOut:
+async def deposit(
+    account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep
+) -> TransactionOut:
     """Add money to the account; returns the DEPOSIT transaction."""
     money = Money.parse(body.amount, body.currency)
-    transaction = await bank.deposit(account_id, money, performed_by=SYSTEM_USER_ID)
+    transaction = await bank.deposit(account_id, money, actor=user)
     return TransactionOut.from_domain(transaction)
 
 
@@ -62,10 +71,12 @@ async def deposit(account_id: UUID, body: MoneyIn, bank: BankDep) -> Transaction
         ErrorCode.VALIDATION_ERROR,
     ),
 )
-async def withdraw(account_id: UUID, body: MoneyIn, bank: BankDep) -> TransactionOut:
+async def withdraw(
+    account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep
+) -> TransactionOut:
     """Take money out of the account; returns the WITHDRAWAL transaction."""
     money = Money.parse(body.amount, body.currency)
-    transaction = await bank.withdraw(account_id, money, performed_by=SYSTEM_USER_ID)
+    transaction = await bank.withdraw(account_id, money, actor=user)
     return TransactionOut.from_domain(transaction)
 
 
@@ -74,9 +85,12 @@ async def withdraw(account_id: UUID, body: MoneyIn, bank: BankDep) -> Transactio
     responses=problem_responses(ErrorCode.ACCOUNT_NOT_FOUND, ErrorCode.VALIDATION_ERROR),
 )
 async def get_statement(
-    account_id: UUID, period: Annotated[StatementQuery, Query()], bank: BankDep
+    account_id: UUID,
+    period: Annotated[StatementQuery, Query()],
+    bank: BankDep,
+    user: CurrentUserDep,
 ) -> StatementOut:
     """Return the account's statement for [from, to); the full history without bounds."""
     # Query() makes FastAPI fill the model from the query string (?from=...&to=...).
-    statement = await bank.statement(account_id, start=period.start, end=period.end)
+    statement = await bank.statement(account_id, actor=user, start=period.start, end=period.end)
     return StatementOut.from_domain(statement)

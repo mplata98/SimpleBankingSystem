@@ -8,6 +8,7 @@ import pytest
 from banking.exceptions import (
     AccountClosedError,
     AccountNotFoundError,
+    AuthenticationError,
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
@@ -15,7 +16,11 @@ from banking.exceptions import (
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
+    InvalidUsernameError,
+    PermissionDeniedError,
     SameAccountTransferError,
+    UsernameTakenError,
+    UserNotFoundError,
 )
 from banking.money import Currency, Money
 
@@ -32,6 +37,11 @@ from banking.money import Currency, Money
         AccountNotFoundError,
         SameAccountTransferError,
         InvalidTransferTitleError,
+        InvalidUsernameError,
+        UsernameTakenError,
+        UserNotFoundError,
+        AuthenticationError,
+        PermissionDeniedError,
     ],
     ids=[
         "invalid_amount",
@@ -43,6 +53,11 @@ from banking.money import Currency, Money
         "account_not_found",
         "same_account_transfer",
         "invalid_transfer_title",
+        "invalid_username",
+        "username_taken",
+        "user_not_found",
+        "authentication",
+        "permission_denied",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -124,3 +139,54 @@ def test_invalid_transfer_title_error_message_names_reason() -> None:
 
     assert str(error) == "Invalid transfer title: must not be empty"
     assert error.reason == "must not be empty"
+
+
+# CR 11: users and logins. No message holds a username: usernames are personal data.
+
+
+def test_invalid_username_error_message_names_reason_only() -> None:
+    error = InvalidUsernameError("must be 3 to 32 characters")
+
+    assert str(error) == "Invalid username: must be 3 to 32 characters"
+    assert error.reason == "must be 3 to 32 characters"
+
+
+def test_username_taken_error_message_does_not_name_the_username() -> None:
+    error = UsernameTakenError()
+
+    assert str(error) == "Username is already taken"
+
+
+def test_user_not_found_error_message_names_user_id() -> None:
+    user_id = uuid4()
+
+    error = UserNotFoundError(user_id)
+
+    assert str(error) == f"User {user_id} not found"
+    assert error.user_id == user_id
+
+
+def test_user_not_found_error_without_id_names_nothing() -> None:
+    # A lookup by username: the username is left out of the message on purpose.
+    error = UserNotFoundError()
+
+    assert str(error) == "User not found"
+    assert error.user_id is None
+
+
+def test_authentication_error_message_is_its_detail() -> None:
+    error = AuthenticationError("Token has expired")
+
+    assert str(error) == "Token has expired"
+    assert error.detail == "Token has expired"
+
+
+def test_permission_denied_error_message_names_the_required_role() -> None:
+    error = PermissionDeniedError()
+
+    assert str(error) == "This action requires the ADMIN role"
+
+
+def test_permission_denied_error_does_not_shadow_the_builtin() -> None:
+    # The builtin PermissionError is an OSError for file permissions: a different thing.
+    assert not issubclass(PermissionDeniedError, OSError)
