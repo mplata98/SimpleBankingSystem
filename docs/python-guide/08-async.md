@@ -328,6 +328,53 @@ client, admin + admin) through `racing_bank` and expects exactly one `UsernameTa
 the lock removed from either method, it fails. User creation is rare, so one lock for all of
 them costs nothing. (A database would add a unique index instead.)
 
+**A try-lock without a lock: the idempotency claim (CR 12).** Two retries of one request, sent
+with the same `Idempotency-Key`, must not both move money. The second one shouldn't *wait* for
+the first, either: the standard answer is `409 Conflict`, "still in progress, retry later". So
+`Bank` needs a *try-lock* ("take it if free, otherwise fail at once"), and in asyncio a plain
+`set` is one:
+
+```python
+# Bank.__init__: (user ID, key) of every keyed operation in progress
+self._keys_in_flight: Final[set[tuple[UUID, str]]] = set()
+
+@contextmanager                       # contextlib: sync, because claiming never waits
+def _claim(self, request: _KeyedRequest | None) -> Iterator[None]:
+    if request is None:               # no key: nothing to claim
+        yield
+        return
+    claim = (request.user_id, request.key)
+    if claim in self._keys_in_flight:  # no await between this check...
+        raise IdempotencyKeyInUseError()
+    self._keys_in_flight.add(claim)    # ...and this add, so no other task runs in between
+    try:
+        yield
+    finally:                           # on success, on an error, and on a cancellation
+        self._keys_in_flight.remove(claim)
+```
+
+- **Why it is atomic.** A task switch happens only at an `await`, and there is none between
+  `in` and `add`. Java needs `ConcurrentHashMap.newKeySet().add()` returning `false` for this;
+  here the event loop's single thread gives the same guarantee for free (the same fact that
+  makes `_lock_for`'s `defaultdict` safe).
+- **Why the `finally` runs on cancellation.** When the block inside `with self._claim(...)`
+  raises, including `asyncio.CancelledError`, `contextlib` throws the exception into the
+  generator at its `yield`, so the `finally` releases the claim. Without the `finally`, a
+  failed or cancelled request would keep its key claimed for good, and every retry would get a
+  409.
+- **Why it can't deadlock.** A claim never waits, so it is never an edge in a wait-for graph,
+  and the account locks keep their sorted order. That is also why it is a plain
+  `@contextmanager` and not an `@asynccontextmanager`: an async one would suggest it might
+  wait.
+- **Why it is released after the commit.** `_change_balance` wraps the whole locked block,
+  `with self._claim(request): async with (lock, uow): ...`, so the claim is released last. The
+  account lock alone isn't enough: two requests with one key but *different accounts* take
+  different locks, and released before the commit, the second could miss the first's record
+  and move money too.
+- **Why a set, not a per-key `asyncio.Lock` registry.** Every request brings a new key, so a
+  lock registry would grow forever (the locks can't be removed safely, see above). The set
+  holds only the requests running right now.
+
 ---
 
 ## 6. Never block the event loop

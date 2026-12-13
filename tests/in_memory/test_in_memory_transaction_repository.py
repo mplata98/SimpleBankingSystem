@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from banking.exceptions import TransactionNotFoundError
 from banking.in_memory import InMemoryTransactionRepository
 from banking.transaction import Transaction, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
@@ -39,6 +40,42 @@ def deposit_at(account_id: UUID, timestamp: datetime) -> Transaction:
         balance_after=usd("10.00"),
         performed_by=TEST_USER_ID,
     )
+
+
+# get (CR 12): a replay reads its original transaction back by ID.
+
+
+async def test_get_returns_committed_transaction(new_uow: UnitOfWorkFactory) -> None:
+    deposit = deposit_at(ACCOUNT_ID, HOUR_0)
+    async with new_uow() as uow:
+        await uow.transactions.append(deposit)
+
+    async with new_uow() as uow:
+        loaded = await uow.transactions.get(deposit.id)
+
+    assert loaded == deposit
+
+
+async def test_get_returns_staged_transaction(new_uow: UnitOfWorkFactory) -> None:
+    deposit = deposit_at(ACCOUNT_ID, HOUR_0)
+
+    async with new_uow() as uow:
+        await uow.transactions.append(deposit)
+        loaded = await uow.transactions.get(deposit.id)
+
+    assert loaded == deposit
+
+
+async def test_get_unknown_transaction_raises_transaction_not_found(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    unknown_id = uuid4()
+
+    async with new_uow() as uow:
+        with pytest.raises(
+            TransactionNotFoundError, match=re.escape(f"Transaction {unknown_id} not found")
+        ):
+            await uow.transactions.get(unknown_id)
 
 
 async def test_list_by_account_returns_only_that_accounts_transactions(

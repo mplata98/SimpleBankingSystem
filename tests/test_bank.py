@@ -22,20 +22,25 @@ from banking.exceptions import (
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
+    IdempotencyKeyInUseError,
+    IdempotencyKeyReusedError,
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
     InvalidTransferTitleError,
     InvalidUsernameError,
     SameAccountTransferError,
+    TransactionNotFoundError,
     UsernameTakenError,
     UserNotFoundError,
 )
+from banking.idempotency import IDEMPOTENCY_KEY_TTL, IdempotencyRecord
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency, Money
 from banking.repositories import (
     AccountRepository,
     ClientRepository,
+    IdempotencyRepository,
     TransactionRepository,
     UserRepository,
 )
@@ -51,6 +56,8 @@ from helpers import (
     FIXED_TIME,
     TEST_PASSWORD_HASH,
     TEST_USER_ID,
+    SettableClock,
+    YieldingUnitOfWork,
     add_client,
     close_in_storage,
     fixed_clock,
@@ -76,6 +83,9 @@ class CrashingLedger:
 
     async def append(self, transaction: Transaction) -> None:
         raise SimulatedCrashError
+
+    async def get(self, transaction_id: UUID) -> Transaction:
+        raise TransactionNotFoundError(transaction_id)  # an empty ledger: nothing was appended
 
     async def list_by_account(
         self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
@@ -247,6 +257,9 @@ class CountingLedger:
         self._writes.tick()
         await self._inner.append(transaction)
 
+    async def get(self, transaction_id: UUID) -> Transaction:
+        return await self._inner.get(transaction_id)
+
     async def list_by_account(
         self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
     ) -> list[Transaction]:
@@ -274,26 +287,6 @@ class CountingUnitOfWork(InMemoryUnitOfWork):
 # Fakes for the concurrency tests. The in-memory repositories are `async def` but never
 # suspend, so without a fake every Bank operation runs to the end in one go and no race can
 # happen. Each fake pauses where a database round trip would: just before the commit.
-
-
-class YieldingUnitOfWork(InMemoryUnitOfWork):
-    """An InMemoryUnitOfWork that gives other tasks a turn before committing.
-
-    The in-memory repositories never suspend, so without this every Bank operation runs to the
-    end in one go and no race can happen. A database round trip would pause here.
-    """
-
-    @override
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        # No try/finally on purpose: in a `finally`, exc_type would still be None, so a
-        # cancelled operation would commit. Cancelled here, the staged changes are dropped.
-        await asyncio.sleep(0)  # a yield point, not a delay: lets every other ready task run
-        await super().__aexit__(exc_type, exc, traceback)
 
 
 @pytest.fixture
@@ -548,7 +541,9 @@ async def test_open_account_stores_no_opening_deposit_when_account_write_fails(
 
     # No account ID exists to query the ledger by, so observe the committed store through its
     # public summary: the client is there, and no account or orphan ledger entry.
-    assert repr(storage) == "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1)"
+    assert repr(storage) == (
+        "InMemoryStorage(clients=1, accounts=0, transactions=0, users=1, idempotency=0)"
+    )
 
 
 async def test_client_can_open_several_accounts_in_same_and_other_currencies(bank: Bank) -> None:
@@ -730,7 +725,9 @@ async def test_create_client_with_invalid_username_raises_and_stores_nothing(
     with pytest.raises(InvalidUsernameError):
         await add_client(bank, "Ann Smith", username="ann smith")
 
-    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0)"
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0)"
+    )
 
 
 @pytest.mark.parametrize(
@@ -747,7 +744,9 @@ async def test_create_client_stores_nothing_when_a_write_fails(
         await add_client(crashing_bank, "Ann Smith")
 
     # Neither a client without a login nor a login without a client.
-    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0)"
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=0)"
+    )
 
 
 async def test_create_client_checks_name_before_username(bank: Bank) -> None:
@@ -2028,3 +2027,719 @@ async def test_balances_report_reads_in_one_unit_of_work(
     await counting_bank.balances_report()
 
     assert len(opened_units) == 1
+
+
+# Idempotency keys (CR 12). A keyed money operation is remembered per (user, key) for 24 hours:
+# a retry with the same request gets the original transaction back, and no money moves again.
+
+KEY: Final = "key-1"
+
+
+async def ledger_of(new_uow: UnitOfWorkFactory, account_id: UUID) -> list[Transaction]:
+    """The account's committed ledger entries, read through a plain unit of work."""
+    async with new_uow() as uow:
+        return await uow.transactions.list_by_account(account_id)
+
+
+@OPERATIONS
+async def test_retry_with_same_key_returns_original_without_moving_money(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
+) -> None:
+    original = await operation(
+        bank, opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+    balance = (await bank.get_account(opened_account.id, actor=admin)).balance
+
+    retry = await operation(bank, opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    assert retry == original  # the very ledger entry: same ID, amount, balance_after, ...
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == balance
+    assert len(await ledger_of(new_uow, opened_account.id)) == 2  # the opening deposit + one
+
+
+@pytest.mark.parametrize("amount", ["10.5", "10.50"], ids=["one-decimal", "two-decimals"])
+async def test_retry_with_amount_written_differently_replays(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User, amount: str
+) -> None:
+    original = await bank.deposit(opened_account.id, usd("10.50"), actor=admin, idempotency_key=KEY)
+
+    # Money treats 10.5 and 10.50 as equal, so the fingerprint does too.
+    retry = await bank.deposit(opened_account.id, usd(amount), actor=admin, idempotency_key=KEY)
+
+    assert retry == original
+    assert len(await ledger_of(new_uow, opened_account.id)) == 2
+
+
+async def test_same_key_for_a_different_operation_raises_reused(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
+) -> None:
+    await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    with pytest.raises(
+        IdempotencyKeyReusedError,
+        match=re.escape("This idempotency key was already used for a different request"),
+    ):
+        await bank.withdraw(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("110.00")
+    assert len(await ledger_of(new_uow, opened_account.id)) == 2
+
+
+async def test_same_key_for_a_different_account_raises_reused(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    with pytest.raises(IdempotencyKeyReusedError):
+        await bank.deposit(opened_other_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    assert len(await ledger_of(new_uow, opened_other_account.id)) == 1
+
+
+@pytest.mark.parametrize(
+    "money",
+    [usd("10.01"), Money(Decimal("10.00"), Currency.EUR)],
+    ids=["other-amount", "other-currency"],
+)
+async def test_same_key_with_different_money_raises_reused(
+    bank: Bank, opened_account: Account, admin: User, money: Money
+) -> None:
+    await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    # Reused, not CurrencyMismatchError: the record is checked before the domain rules.
+    with pytest.raises(IdempotencyKeyReusedError):
+        await bank.deposit(opened_account.id, money, actor=admin, idempotency_key=KEY)
+
+
+async def test_same_key_from_two_users_performs_both_operations(
+    bank: Bank, opened_account: Account, admin: User, customer: User
+) -> None:
+    by_admin = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    by_customer = await bank.deposit(
+        opened_account.id, usd("10.00"), actor=customer, idempotency_key=KEY
+    )
+
+    assert by_customer.id != by_admin.id
+    assert by_customer.performed_by == customer.id
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("120.00")
+
+
+async def test_failed_operation_is_not_remembered(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    with pytest.raises(InsufficientFundsError):
+        await bank.withdraw(opened_account.id, usd("150.00"), actor=admin, idempotency_key=KEY)
+    await bank.deposit(opened_account.id, usd("50.00"), actor=admin)
+
+    # The failure stored nothing, so the retry runs again, and now succeeds.
+    retry = await bank.withdraw(opened_account.id, usd("150.00"), actor=admin, idempotency_key=KEY)
+
+    assert retry.balance_after == usd("0.00")
+
+
+async def test_keyed_retry_after_a_failure_with_another_body_is_not_reused(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    with pytest.raises(InsufficientFundsError):
+        await bank.withdraw(opened_account.id, usd("150.00"), actor=admin, idempotency_key=KEY)
+
+    # Nothing was remembered, so the key is still free for any request.
+    transaction = await bank.withdraw(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert transaction.balance_after == usd("90.00")
+
+
+# Expiry: a record lives for 24 hours from its transaction's timestamp, measured with the Bank's
+# clock. `settable_bank` uses a clock the test moves by assigning `clock.now`.
+
+
+@pytest.fixture
+def clock() -> SettableClock:
+    return SettableClock(FIXED_TIME)
+
+
+@pytest.fixture
+def settable_bank(new_uow: UnitOfWorkFactory, clock: SettableClock) -> Bank:
+    """A Bank over the test's ``storage`` whose clock the test can move."""
+    return Bank(new_uow=new_uow, clock=clock)
+
+
+async def test_retry_just_before_24_hours_returns_original_transaction(
+    settable_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    clock: SettableClock,
+    opened_account: Account,
+    admin: User,
+) -> None:
+    original = await settable_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+    clock.now = FIXED_TIME + IDEMPOTENCY_KEY_TTL - timedelta(microseconds=1)
+
+    retry = await settable_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert retry == original
+    assert len(await ledger_of(new_uow, opened_account.id)) == 2
+
+
+async def test_retry_at_24_hours_performs_the_operation_again(
+    settable_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    clock: SettableClock,
+    opened_account: Account,
+    admin: User,
+) -> None:
+    original = await settable_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+    clock.now = FIXED_TIME + IDEMPOTENCY_KEY_TTL  # exactly 24 hours: the key is forgotten
+
+    again = await settable_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+    replay_of_again = await settable_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert again.id != original.id
+    assert again.timestamp == FIXED_TIME + IDEMPOTENCY_KEY_TTL
+    assert replay_of_again == again  # the expired record was overwritten by the new one
+    assert len(await ledger_of(new_uow, opened_account.id)) == 3
+
+
+async def test_expired_key_may_be_used_for_a_different_request(
+    settable_bank: Bank, clock: SettableClock, opened_account: Account, admin: User
+) -> None:
+    await settable_bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+    clock.now = FIXED_TIME + IDEMPOTENCY_KEY_TTL
+
+    withdrawal = await settable_bank.withdraw(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert withdrawal.type is TransactionType.WITHDRAWAL
+
+
+# Atomicity: the record is staged in the operation's own unit of work, so the money and the
+# record are stored together or not at all.
+
+
+class CrashingIdempotencyRecords:
+    """An IdempotencyRepository that stages the record, then fails (reads work normally)."""
+
+    def __init__(self, inner: IdempotencyRepository) -> None:
+        self._inner: Final = inner
+
+    async def get(self, user_id: UUID, key: str) -> IdempotencyRecord | None:
+        return await self._inner.get(user_id, key)
+
+    async def save(self, record: IdempotencyRecord) -> None:
+        # Staged first, like CrashingAccountUpdates: the test can then see it was discarded.
+        await self._inner.save(record)
+        raise SimulatedCrashError
+
+
+class CrashingIdempotencyUnitOfWork(InMemoryUnitOfWork):
+    """Raises when Bank saves the idempotency record: after the money writes were staged."""
+
+    @property
+    @override
+    def idempotency(self) -> IdempotencyRepository:  # Protocol type: mypy checks the fake
+        return CrashingIdempotencyRecords(super().idempotency)
+
+
+# Each call gets (bank, actor, account ID, other account ID); a transfer sends to the other one.
+KEYED_MONEY_CALLS = pytest.mark.parametrize(
+    "call",
+    [
+        lambda bank, actor, account, _: bank.deposit(
+            account, usd("10.00"), actor=actor, idempotency_key=KEY
+        ),
+        lambda bank, actor, account, _: bank.withdraw(
+            account, usd("10.00"), actor=actor, idempotency_key=KEY
+        ),
+        lambda bank, actor, account, other: bank.transfer(
+            account, other, usd("10.00"), actor=actor, idempotency_key=KEY
+        ),
+    ],
+    ids=["deposit", "withdraw", "transfer"],
+)
+
+
+@KEYED_MONEY_CALLS
+async def test_crash_while_saving_the_record_moves_no_money(
+    bank: Bank,
+    storage: InMemoryStorage,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+    call: _AccountCall,
+) -> None:
+    crashing_bank = Bank(new_uow=lambda: CrashingIdempotencyUnitOfWork(storage), clock=fixed_clock)
+
+    with pytest.raises(SimulatedCrashError):
+        await call(crashing_bank, admin, opened_account.id, opened_other_account.id)
+
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
+    assert len(await ledger_of(new_uow, opened_account.id)) == 1
+    assert len(await ledger_of(new_uow, opened_other_account.id)) == 1
+    async with new_uow() as uow:
+        assert await uow.idempotency.get(admin.id, KEY) is None
+
+
+# The keyed guards. A key is optional in Bank (None: not idempotent), but a given key must be
+# well-formed, and keyed calls check money's type before the lookup: the fingerprint reads it.
+
+
+@pytest.mark.parametrize(
+    "key", ["", "a b", "klucz-ż", "x" * 256], ids=["empty", "space", "non-ascii", "too-long"]
+)
+@OPERATIONS
+async def test_keyed_operation_with_malformed_idempotency_key_raises_value_error(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
+    key: str,
+) -> None:
+    # "" is malformed, not "no key": only None means no key (`is not None`, not truthiness).
+    with pytest.raises(
+        ValueError,
+        match=re.escape("idempotency_key must be 1 to 255 visible ASCII characters (no spaces)"),
+    ):
+        await operation(bank, opened_account.id, usd("10.00"), actor=admin, idempotency_key=key)
+
+    assert len(await ledger_of(new_uow, opened_account.id)) == 1
+
+
+@OPERATIONS
+async def test_keyed_operation_with_non_str_idempotency_key_raises_type_error(
+    bank: Bank,
+    opened_account: Account,
+    operation: Callable[..., Awaitable[Transaction]],
+    admin: User,
+) -> None:
+    with pytest.raises(TypeError, match=re.escape("idempotency_key must be a str, not int")):
+        await operation(bank, opened_account.id, usd("10.00"), actor=admin, idempotency_key=5)
+
+
+async def test_keyed_operation_with_malformed_key_raises_before_lookup(
+    bank: Bank, admin: User
+) -> None:
+    with pytest.raises(ValueError, match=re.escape("idempotency_key must be")):
+        await bank.deposit(uuid4(), usd("10.00"), actor=admin, idempotency_key="a b")
+
+
+async def test_keyed_deposit_with_non_money_raises_type_error_before_lookup(
+    bank: Bank, admin: User
+) -> None:
+    # Keyed calls fingerprint the money, so its type is checked before the account lookup.
+    deposit: Callable[..., Awaitable[Transaction]] = bank.deposit
+
+    with pytest.raises(TypeError, match=re.escape("Account operations take Money, not str")):
+        await deposit(uuid4(), "10.00", actor=admin, idempotency_key=KEY)
+
+
+async def test_unkeyed_deposit_with_non_money_and_unknown_account_raises_account_not_found(
+    bank: Bank, admin: User
+) -> None:
+    # Without a key, CR 05's order is kept exactly: the account is looked up first.
+    deposit: Callable[..., Awaitable[Transaction]] = bank.deposit
+    unknown_id = uuid4()
+
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
+        await deposit(unknown_id, "10.00", actor=admin)
+
+
+# Concurrency (the claim). A keyed operation claims (user, key) before taking account locks and
+# releases it only after the commit. A second request with a claimed key is rejected at once
+# with IdempotencyKeyInUseError (409): nothing waits, so nothing can deadlock.
+
+
+async def test_request_while_same_key_is_in_flight_raises_in_use(
+    bank: Bank, storage: InMemoryStorage, opened_account: Account, admin: User
+) -> None:
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    # The first deposit gets a plain unit (its access check) and then the gate (its locked
+    # unit). The second gets a plain unit for its access check and is rejected at the claim.
+    units = iter(
+        [
+            InMemoryUnitOfWork(storage),
+            GatedUnitOfWork(storage, reached=reached, release=release),
+            InMemoryUnitOfWork(storage),
+        ]
+    )
+    gated_bank = Bank(new_uow=lambda: next(units), clock=fixed_clock)
+
+    async with asyncio.TaskGroup() as tg:
+        first = tg.create_task(
+            gated_bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+        )
+        async with asyncio.timeout(1):
+            await reached.wait()  # the first deposit is paused before its commit
+            with pytest.raises(
+                IdempotencyKeyInUseError,
+                match=re.escape(
+                    "A request with this idempotency key is still in progress; retry later"
+                ),
+            ):
+                await gated_bank.deposit(
+                    opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+                )
+        release.set()
+
+    # Once the first one finished, a retry gets the definitive answer: the replay.
+    retry = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+    assert retry == first.result()
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("110.00")
+
+
+async def test_concurrent_requests_with_one_key_move_money_once(
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
+) -> None:
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            *(
+                racing_bank.deposit(
+                    opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+                )
+                for _ in range(10)
+            ),
+            return_exceptions=True,
+        )
+
+    # Exact, because racing_bank's interleaving is deterministic: every task passes its access
+    # check before the first one commits, so the other nine find the key claimed.
+    assert Counter(type(result) for result in results) == {
+        Transaction: 1,
+        IdempotencyKeyInUseError: 9,
+    }
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("110.00")
+    assert len(await ledger_of(new_uow, opened_account.id)) == 2
+
+
+async def test_concurrent_requests_with_one_key_on_different_accounts_move_money_once(
+    bank: Bank,
+    racing_bank: Bank,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    # Different accounts take different locks: only the claim stops both from missing the
+    # record (neither is committed when the other looks it up).
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY),
+            racing_bank.deposit(
+                opened_other_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+            ),
+            return_exceptions=True,
+        )
+
+    assert Counter(type(result) for result in results) == {
+        Transaction: 1,
+        IdempotencyKeyInUseError: 1,
+    }
+    first = await bank.get_account(opened_account.id, actor=admin)
+    second = await bank.get_account(opened_other_account.id, actor=admin)
+    assert first.balance + second.balance == usd("210.00")
+
+
+async def test_key_is_free_again_after_a_failed_request(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    with pytest.raises(InsufficientFundsError):
+        await bank.withdraw(opened_account.id, usd("150.00"), actor=admin, idempotency_key=KEY)
+
+    # Not IdempotencyKeyInUseError: the claim was released although the request failed.
+    transaction = await bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert transaction.balance_after == usd("110.00")
+
+
+async def test_key_is_free_again_after_a_cancelled_request(
+    bank: Bank, storage: InMemoryStorage, opened_account: Account, admin: User
+) -> None:
+    reached = asyncio.Event()
+    release = asyncio.Event()  # never set: the first deposit is cancelled while it waits
+    units = iter(
+        [
+            InMemoryUnitOfWork(storage),
+            GatedUnitOfWork(storage, reached=reached, release=release),
+            InMemoryUnitOfWork(storage),
+            InMemoryUnitOfWork(storage),
+        ]
+    )
+    gated_bank = Bank(new_uow=lambda: next(units), clock=fixed_clock)
+    first = asyncio.create_task(
+        gated_bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+    )
+    async with asyncio.timeout(1):
+        await reached.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    # The same Bank: its claim set is the one the cancelled request used.
+    transaction = await gated_bank.deposit(
+        opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+    )
+
+    assert transaction.balance_after == usd("110.00")  # the cancelled deposit stored nothing
+
+
+async def test_held_key_does_not_block_other_keys_or_users(
+    bank: Bank,
+    storage: InMemoryStorage,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+    customer: User,
+) -> None:
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    # The admin's paused deposit on Ben's account, then two calls of two units each.
+    units = iter(
+        [
+            InMemoryUnitOfWork(storage),
+            GatedUnitOfWork(storage, reached=reached, release=release),
+            *(InMemoryUnitOfWork(storage) for _ in range(4)),
+        ]
+    )
+    gated_bank = Bank(new_uow=lambda: next(units), clock=fixed_clock)
+
+    async with asyncio.TaskGroup() as tg:
+        paused = tg.create_task(
+            gated_bank.deposit(
+                opened_other_account.id, usd("10.00"), actor=admin, idempotency_key=KEY
+            )
+        )
+        async with asyncio.timeout(1):
+            await reached.wait()
+            # The same user with another key, and another user with the same key.
+            await gated_bank.deposit(
+                opened_account.id, usd("10.00"), actor=admin, idempotency_key="key-2"
+            )
+            await gated_bank.deposit(
+                opened_account.id, usd("10.00"), actor=customer, idempotency_key=KEY
+            )
+        assert not paused.done()  # it really was still holding the claim
+        release.set()
+
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("120.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("110.00")
+
+
+# Keyed transfers. The fingerprint holds both account IDs, the money and the title as the
+# domain stores it (stripped). A replay returns the sender's TRANSFER_OUT, never the TRANSFER_IN.
+
+
+async def test_transfer_retry_with_same_key_returns_original_without_moving_money(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    original = await bank.transfer(
+        opened_account.id,
+        opened_other_account.id,
+        usd("30.00"),
+        actor=admin,
+        title="Rent",
+        idempotency_key=KEY,
+    )
+
+    retry = await bank.transfer(
+        opened_account.id,
+        opened_other_account.id,
+        usd("30.00"),
+        actor=admin,
+        title="Rent",
+        idempotency_key=KEY,
+    )
+
+    assert retry == original
+    assert retry.type is TransactionType.TRANSFER_OUT
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("70.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("130.00")
+    assert len(await ledger_of(new_uow, opened_other_account.id)) == 2
+
+
+async def test_transfer_retry_with_title_spaced_differently_replays(
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
+) -> None:
+    original = await bank.transfer(
+        opened_account.id,
+        opened_other_account.id,
+        usd("30.00"),
+        actor=admin,
+        title=" Rent ",
+        idempotency_key=KEY,
+    )
+
+    # The domain stores both titles as "Rent", so they are the same request.
+    retry = await bank.transfer(
+        opened_account.id,
+        opened_other_account.id,
+        usd("30.00"),
+        actor=admin,
+        title="Rent",
+        idempotency_key=KEY,
+    )
+
+    assert retry == original
+
+
+@pytest.mark.parametrize("title", ["Rent for May", None], ids=["other-title", "no-title"])
+async def test_transfer_with_same_key_and_different_title_raises_reused(
+    bank: Bank,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+    title: str | None,
+) -> None:
+    await bank.transfer(
+        opened_account.id,
+        opened_other_account.id,
+        usd("30.00"),
+        actor=admin,
+        title="Rent",
+        idempotency_key=KEY,
+    )
+
+    with pytest.raises(IdempotencyKeyReusedError):
+        await bank.transfer(
+            opened_account.id,
+            opened_other_account.id,
+            usd("30.00"),
+            actor=admin,
+            title=title,
+            idempotency_key=KEY,
+        )
+
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("70.00")
+
+
+async def test_transfer_with_same_key_and_swapped_accounts_raises_reused(
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
+) -> None:
+    await bank.transfer(
+        opened_account.id, opened_other_account.id, usd("30.00"), actor=admin, idempotency_key=KEY
+    )
+
+    with pytest.raises(IdempotencyKeyReusedError):
+        await bank.transfer(
+            opened_other_account.id,
+            opened_account.id,
+            usd("30.00"),
+            actor=admin,
+            idempotency_key=KEY,
+        )
+
+
+async def test_keyed_transfer_with_bytes_title_raises_type_error_naming_the_title(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    # Callable[..., ...] lets the test pass bytes without a type: ignore.
+    transfer: Callable[..., Awaitable[Transaction]] = bank.transfer
+
+    # The domain's own message, not json's "not JSON serializable" from the fingerprint.
+    with pytest.raises(TypeError, match=re.escape("title must be a str or None, not bytes")):
+        await transfer(
+            opened_account.id,
+            opened_other_account.id,
+            usd("10.00"),
+            actor=admin,
+            title=b"Rent",
+            idempotency_key=KEY,
+        )
+
+    assert len(await ledger_of(new_uow, opened_account.id)) == 1
+
+
+async def test_keyed_transfer_with_malformed_key_raises_value_error(
+    bank: Bank, opened_account: Account, opened_other_account: Account, admin: User
+) -> None:
+    with pytest.raises(ValueError, match=re.escape("idempotency_key must be")):
+        await bank.transfer(
+            opened_account.id,
+            opened_other_account.id,
+            usd("10.00"),
+            actor=admin,
+            idempotency_key="",
+        )
+
+
+async def test_keyed_transfer_with_non_money_raises_type_error_before_lookup(
+    bank: Bank, admin: User
+) -> None:
+    transfer: Callable[..., Awaitable[Transaction]] = bank.transfer
+
+    with pytest.raises(TypeError, match=re.escape("Account operations take Money, not str")):
+        await transfer(uuid4(), uuid4(), "10.00", actor=admin, idempotency_key=KEY)
+
+
+async def test_keyed_transfer_to_the_same_account_still_raises_same_account_first(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    transfer: Callable[..., Awaitable[Transaction]] = bank.transfer
+
+    # Neither the str money nor the malformed key is reported: the same-account check is first.
+    with pytest.raises(SameAccountTransferError):
+        await transfer(
+            opened_account.id, opened_account.id, "10.00", actor=admin, idempotency_key="a b"
+        )
+
+
+async def test_concurrent_transfers_with_one_key_move_money_once(
+    bank: Bank,
+    racing_bank: Bank,
+    opened_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            *(
+                racing_bank.transfer(
+                    opened_account.id,
+                    opened_other_account.id,
+                    usd("10.00"),
+                    actor=admin,
+                    idempotency_key=KEY,
+                )
+                for _ in range(10)
+            ),
+            return_exceptions=True,
+        )
+
+    assert Counter(type(result) for result in results) == {
+        Transaction: 1,
+        IdempotencyKeyInUseError: 9,
+    }
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("90.00")
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("110.00")

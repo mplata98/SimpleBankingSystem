@@ -13,6 +13,7 @@ from typing import Protocol, Self
 from banking.repositories import (
     AccountRepository,
     ClientRepository,
+    IdempotencyRepository,
     TransactionRepository,
     UserRepository,
 )
@@ -43,6 +44,11 @@ class UnitOfWork(Protocol):
     @property
     def users(self) -> UserRepository:
         """The user logins, as seen by this unit of work (its staged changes included)."""
+        ...
+
+    @property
+    def idempotency(self) -> IdempotencyRepository:
+        """The idempotency records, as seen by this unit of work (its staged ones included)."""
         ...
 
     async def __aenter__(self) -> Self:

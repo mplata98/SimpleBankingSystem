@@ -17,6 +17,7 @@ from helpers import (
     add_client,
     assert_problem,
     close_in_storage,
+    idempotency_header,
     usd,
 )
 
@@ -67,6 +68,7 @@ async def test_deposit_returns_201_with_the_transaction(
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/deposits",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert response.status_code == 201
@@ -89,6 +91,7 @@ async def test_withdraw_returns_201_with_the_transaction(
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/withdrawals",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert response.status_code == 201
@@ -109,7 +112,9 @@ async def test_deposit_pads_amounts_to_two_decimals(
     api: httpx.AsyncClient, opened_account: Account
 ) -> None:
     response = await api.post(
-        f"/api/v1/accounts/{opened_account.id}/deposits", json={"amount": "10", "currency": "USD"}
+        f"/api/v1/accounts/{opened_account.id}/deposits",
+        json={"amount": "10", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert response.status_code == 201
@@ -128,6 +133,7 @@ async def test_money_operation_changes_the_balance(
     await api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     response = await api.get(f"/api/v1/accounts/{opened_account.id}")
@@ -147,6 +153,7 @@ async def test_money_operation_records_the_logged_in_user(
     await customer_api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     # performed_by is not in the response, so read the ledger (as an admin may).
@@ -161,8 +168,11 @@ async def test_money_operation_records_the_logged_in_user(
 async def request(
     api: httpx.AsyncClient, method: str, path: str, body: dict[str, str] | None
 ) -> httpx.Response:
-    """Send one request; ``body`` None means no JSON body."""
-    return await api.request(method, path, json=body)
+    """Send one request; ``body`` None means no JSON body.
+
+    Always with an Idempotency-Key: the money routes require it, and the others ignore it.
+    """
+    return await api.request(method, path, json=body, headers=idempotency_header())
 
 
 ACCOUNT_REQUESTS = pytest.mark.parametrize(
@@ -217,6 +227,7 @@ async def test_customer_request_for_foreign_account_changes_nothing(
     await customer_api.post(
         f"/api/v1/accounts/{opened_other_account.id}/withdrawals",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     response = await api.get(f"/api/v1/accounts/{opened_other_account.id}")  # as the admin
@@ -228,7 +239,9 @@ async def test_money_operation_on_unknown_account_returns_404_account_not_found(
     api: httpx.AsyncClient, path: str
 ) -> None:
     response = await api.post(
-        f"/api/v1/accounts/{UNKNOWN_ID}/{path}", json={"amount": "10.00", "currency": "USD"}
+        f"/api/v1/accounts/{UNKNOWN_ID}/{path}",
+        json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=404, code="account_not_found")
@@ -244,6 +257,7 @@ async def test_money_operation_on_closed_account_returns_409_account_closed(
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=409, code="account_closed")
@@ -256,6 +270,7 @@ async def test_money_operation_in_another_currency_returns_422_currency_mismatch
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "EUR"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="currency_mismatch")
@@ -279,7 +294,9 @@ async def test_money_operation_with_invalid_amount_returns_422_invalid_amount(
     api: httpx.AsyncClient, opened_account: Account, path: str, amount: str, detail: str
 ) -> None:
     response = await api.post(
-        f"/api/v1/accounts/{opened_account.id}/{path}", json={"amount": amount, "currency": "USD"}
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": amount, "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="invalid_amount")
@@ -295,7 +312,9 @@ async def test_deposit_above_maximum_balance_returns_422_invalid_amount(
     )
 
     response = await api.post(
-        f"/api/v1/accounts/{account.id}/deposits", json={"amount": "0.01", "currency": "USD"}
+        f"/api/v1/accounts/{account.id}/deposits",
+        json={"amount": "0.01", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="invalid_amount")
@@ -307,6 +326,7 @@ async def test_withdraw_more_than_balance_returns_409_insufficient_funds(
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/withdrawals",
         json={"amount": "100.01", "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=409, code="insufficient_funds")
@@ -322,7 +342,9 @@ async def test_money_operation_with_malformed_amount_returns_422_validation_erro
     api: httpx.AsyncClient, opened_account: Account, path: str, amount: object
 ) -> None:
     response = await api.post(
-        f"/api/v1/accounts/{opened_account.id}/{path}", json={"amount": amount, "currency": "USD"}
+        f"/api/v1/accounts/{opened_account.id}/{path}",
+        json={"amount": amount, "currency": "USD"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="validation_error")
@@ -336,6 +358,7 @@ async def test_money_operation_with_unknown_field_returns_422_validation_error(
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
         json={"amount": "10.00", "currency": "USD", "amonut": "5.00"},
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="validation_error")

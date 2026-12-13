@@ -331,9 +331,19 @@ class _BalanceOperation(Protocol):
         clock: Clock,
     ) -> Transaction: ...
 
-# in Bank: deposit and withdraw differ only in the operation they pass
-return await self._change_balance(Account.deposit, account_id, money, performed_by)
+# in Bank: a dict of functions, keyed by the TransactionType, instead of a strategy class
+_BALANCE_OPERATIONS: Final[Mapping[TransactionType, _BalanceOperation]] = {
+    TransactionType.DEPOSIT: Account.deposit,
+    TransactionType.WITHDRAWAL: Account.withdraw,
+}
+
+# deposit and withdraw differ only in the kind they pass to _change_balance, which calls
+# _BALANCE_OPERATIONS[kind](account, money, client=..., performed_by=..., clock=...)
+return await self._change_balance(TransactionType.DEPOSIT, account_id, money, actor, key)
 ```
+
+Since CR 12 the kind is passed rather than the method, because it also names the operation in
+an idempotency fingerprint: one value instead of two arguments that could disagree.
 
 The `/` makes `account` and `money` positional-only, so any parameter names match (the real
 first one is called `self`); the keyword-only names must match exactly. mypy checks

@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from uuid import uuid4
 
 import pytest
 
@@ -9,9 +10,11 @@ import banking.in_memory
 from banking.account import Account
 from banking.client import Client
 from banking.exceptions import UserNotFoundError
+from banking.idempotency import IDEMPOTENCY_KEY_TTL, IdempotencyRecord, request_fingerprint
 from banking.in_memory import (
     InMemoryAccountRepository,
     InMemoryClientRepository,
+    InMemoryIdempotencyRepository,
     InMemoryStorage,
     InMemoryTransactionRepository,
     InMemoryUnitOfWork,
@@ -20,7 +23,7 @@ from banking.in_memory import (
 from banking.money import Currency
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
-from helpers import TEST_USER_ID, fixed_clock, usd
+from helpers import FIXED_TIME, TEST_USER_ID, fixed_clock, usd
 
 OUTSIDE_BLOCK_MESSAGE = "Use the repositories inside 'async with uow:'"
 
@@ -151,7 +154,7 @@ async def test_entering_an_active_unit_of_work_raises_runtime_error(
                 pass
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users"])
+@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users", "idempotency"])
 def test_repositories_before_entering_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -161,7 +164,7 @@ def test_repositories_before_entering_raise_runtime_error(
         getattr(uow, name)
 
 
-@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users"])
+@pytest.mark.parametrize("name", ["clients", "accounts", "transactions", "users", "idempotency"])
 async def test_repositories_after_exit_raise_runtime_error(
     new_uow: UnitOfWorkFactory, name: str
 ) -> None:
@@ -241,7 +244,9 @@ async def test_storage_repr_shows_counts_not_contents(
         await uow.accounts.add(account)
 
     # Counts only: client names are personal data, and reprs end up in logs.
-    assert repr(storage) == "InMemoryStorage(clients=1, accounts=1, transactions=0, users=0)"
+    assert repr(storage) == (
+        "InMemoryStorage(clients=1, accounts=1, transactions=0, users=0, idempotency=0)"
+    )
 
 
 async def test_users_are_committed_on_normal_exit(new_uow: UnitOfWorkFactory, user: User) -> None:
@@ -274,7 +279,61 @@ async def test_storage_repr_counts_users(
         await uow.users.add(user)
 
     # A count, never usernames: they are personal data.
-    assert repr(storage) == "InMemoryStorage(clients=0, accounts=0, transactions=0, users=1)"
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=1, idempotency=0)"
+    )
+
+
+# Idempotency records (CR 12): staged and committed like every other write.
+
+
+def keyed_record() -> IdempotencyRecord:
+    """A record for TEST_USER_ID's key "key-1"; the IDs are placeholders."""
+    return IdempotencyRecord(
+        user_id=TEST_USER_ID,
+        key="key-1",
+        fingerprint=request_fingerprint("DEPOSIT", "some-account", "10.00", "USD"),
+        transaction_id=uuid4(),
+        expires_at=FIXED_TIME + IDEMPOTENCY_KEY_TTL,
+    )
+
+
+async def test_idempotency_records_are_committed_on_normal_exit(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    record = keyed_record()
+    async with new_uow() as uow:
+        await uow.idempotency.save(record)
+
+    async with new_uow() as uow:
+        loaded = await uow.idempotency.get(TEST_USER_ID, "key-1")
+    assert loaded == record
+
+
+async def test_idempotency_records_are_discarded_on_error(new_uow: UnitOfWorkFactory) -> None:
+    async def save_then_crash() -> None:
+        async with new_uow() as uow:
+            await uow.idempotency.save(keyed_record())
+            raise SimulatedCrashError
+
+    with pytest.raises(SimulatedCrashError):
+        await save_then_crash()
+
+    async with new_uow() as uow:
+        loaded = await uow.idempotency.get(TEST_USER_ID, "key-1")
+    assert loaded is None
+
+
+async def test_storage_repr_counts_idempotency_records(
+    storage: InMemoryStorage, new_uow: UnitOfWorkFactory
+) -> None:
+    async with new_uow() as uow:
+        await uow.idempotency.save(keyed_record())
+
+    # A count, never keys.
+    assert repr(storage) == (
+        "InMemoryStorage(clients=0, accounts=0, transactions=0, users=0, idempotency=1)"
+    )
 
 
 async def test_unit_of_work_repr_shows_whether_active(new_uow: UnitOfWorkFactory) -> None:
@@ -294,6 +353,7 @@ def test_in_memory_names_are_importable_from_subpackage() -> None:
     assert set(banking.in_memory.__all__) == {
         InMemoryAccountRepository.__name__,
         InMemoryClientRepository.__name__,
+        InMemoryIdempotencyRepository.__name__,
         InMemoryStorage.__name__,
         InMemoryTransactionRepository.__name__,
         InMemoryUnitOfWork.__name__,

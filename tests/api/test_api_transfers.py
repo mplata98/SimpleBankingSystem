@@ -14,7 +14,7 @@ from banking.bank import Bank
 from banking.transaction import MAX_TITLE_LENGTH, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
-from helpers import UNKNOWN_ID, assert_problem, close_in_storage
+from helpers import UNKNOWN_ID, assert_problem, close_in_storage, idempotency_header
 
 
 def transfer_body(from_id: UUID, to_id: UUID, amount: str = "10.00") -> dict[str, str]:
@@ -39,6 +39,7 @@ async def test_transfer_returns_201_with_the_senders_transaction(
             "currency": "USD",
             "title": "Rent",
         },
+        headers=idempotency_header(),
     )
 
     assert response.status_code == 201
@@ -58,7 +59,9 @@ async def test_transfer_id_links_to_the_receivers_entry(
     opened_other_account: Account,
 ) -> None:
     response = await api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id),
+        headers=idempotency_header(),
     )
 
     async with new_uow() as uow:
@@ -74,6 +77,7 @@ async def test_transfer_moves_money_between_the_accounts(
     await api.post(
         "/api/v1/transfers",
         json=transfer_body(opened_account.id, opened_other_account.id, amount="30.00"),
+        headers=idempotency_header(),
     )
 
     sender = (await api.get(f"/api/v1/accounts/{opened_account.id}")).json()
@@ -91,7 +95,7 @@ async def test_transfer_without_title_has_null_title(
 ) -> None:
     body = transfer_body(opened_account.id, opened_other_account.id) | title
 
-    response = await api.post("/api/v1/transfers", json=body)
+    response = await api.post("/api/v1/transfers", json=body, headers=idempotency_header())
 
     assert response.status_code == 201
     assert response.json()["title"] is None
@@ -101,7 +105,9 @@ async def test_transfer_response_shows_nothing_of_the_receiver(
     api: httpx.AsyncClient, opened_account: Account, opened_other_account: Account
 ) -> None:
     response = await api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id),
+        headers=idempotency_header(),
     )
 
     body = response.json()
@@ -123,7 +129,9 @@ async def test_transfer_to_same_account_returns_422_same_account_transfer(
     api: httpx.AsyncClient, opened_account: Account
 ) -> None:
     response = await api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_account.id),
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="same_account_transfer")
@@ -138,7 +146,9 @@ async def test_transfer_with_unknown_account_returns_404_account_not_found(
         "receiver": (opened_account.id, UNKNOWN_ID),
     }[side]
 
-    response = await api.post("/api/v1/transfers", json=transfer_body(from_id, to_id))
+    response = await api.post(
+        "/api/v1/transfers", json=transfer_body(from_id, to_id), headers=idempotency_header()
+    )
 
     assert_problem(response, status=404, code="account_not_found")
     assert response.json()["detail"] == f"Account {UNKNOWN_ID} not found"
@@ -152,7 +162,7 @@ async def test_transfer_with_invalid_title_returns_422_invalid_transfer_title(
 ) -> None:
     body = transfer_body(opened_account.id, opened_other_account.id) | {"title": title}
 
-    response = await api.post("/api/v1/transfers", json=body)
+    response = await api.post("/api/v1/transfers", json=body, headers=idempotency_header())
 
     assert_problem(response, status=422, code="invalid_transfer_title")
 
@@ -169,7 +179,9 @@ async def test_transfer_with_closed_account_returns_409_account_closed(
     await close_in_storage(new_uow, closed_id)
 
     response = await api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id),
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=409, code="account_closed")
@@ -181,7 +193,7 @@ async def test_transfer_in_another_currency_returns_422_currency_mismatch(
 ) -> None:
     body = transfer_body(opened_account.id, opened_other_account.id) | {"currency": "EUR"}
 
-    response = await api.post("/api/v1/transfers", json=body)
+    response = await api.post("/api/v1/transfers", json=body, headers=idempotency_header())
 
     assert_problem(response, status=422, code="currency_mismatch")
 
@@ -193,6 +205,7 @@ async def test_transfer_with_invalid_amount_returns_422_invalid_amount(
     response = await api.post(
         "/api/v1/transfers",
         json=transfer_body(opened_account.id, opened_other_account.id, amount=amount),
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=422, code="invalid_amount")
@@ -204,6 +217,7 @@ async def test_transfer_more_than_balance_returns_409_insufficient_funds(
     response = await api.post(
         "/api/v1/transfers",
         json=transfer_body(opened_account.id, opened_other_account.id, amount="100.01"),
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=409, code="insufficient_funds")
@@ -251,7 +265,7 @@ async def test_transfer_more_than_balance_returns_409_insufficient_funds(
 async def test_transfer_with_malformed_body_returns_422_validation_error(
     api: httpx.AsyncClient, body: dict[str, object], loc: list[str]
 ) -> None:
-    response = await api.post("/api/v1/transfers", json=body)
+    response = await api.post("/api/v1/transfers", json=body, headers=idempotency_header())
 
     assert_problem(response, status=422, code="validation_error")
     assert response.json()["errors"][0]["loc"] == loc
@@ -265,10 +279,14 @@ async def test_customer_transfer_from_foreign_account_returns_the_same_404_as_an
     customer_api: httpx.AsyncClient, opened_account: Account, opened_other_account: Account
 ) -> None:
     foreign = await customer_api.post(
-        "/api/v1/transfers", json=transfer_body(opened_other_account.id, opened_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_other_account.id, opened_account.id),
+        headers=idempotency_header(),
     )
     unknown = await customer_api.post(
-        "/api/v1/transfers", json=transfer_body(UNKNOWN_ID, opened_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(UNKNOWN_ID, opened_account.id),
+        headers=idempotency_header(),
     )
 
     assert_problem(foreign, status=404, code="account_not_found")
@@ -284,6 +302,7 @@ async def test_customer_transfer_to_foreign_account_returns_201(
     response = await customer_api.post(
         "/api/v1/transfers",
         json=transfer_body(opened_account.id, opened_other_account.id, amount="30.00"),
+        headers=idempotency_header(),
     )
 
     assert response.status_code == 201
@@ -300,7 +319,9 @@ async def test_customer_transfer_to_foreign_closed_account_returns_409_account_c
     await close_in_storage(new_uow, opened_other_account.id)
 
     response = await customer_api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id),
+        headers=idempotency_header(),
     )
 
     # Told on purpose (plan Q8): the sender needs to know why the transfer failed.
@@ -311,7 +332,9 @@ async def test_customer_transfer_to_unknown_account_returns_404_account_not_foun
     customer_api: httpx.AsyncClient, opened_account: Account
 ) -> None:
     response = await customer_api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, UNKNOWN_ID)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, UNKNOWN_ID),
+        headers=idempotency_header(),
     )
 
     assert_problem(response, status=404, code="account_not_found")
@@ -327,7 +350,9 @@ async def test_transfer_records_the_logged_in_user(
     opened_other_account: Account,
 ) -> None:
     await customer_api.post(
-        "/api/v1/transfers", json=transfer_body(opened_account.id, opened_other_account.id)
+        "/api/v1/transfers",
+        json=transfer_body(opened_account.id, opened_other_account.id),
+        headers=idempotency_header(),
     )
 
     sender = await bank.statement(opened_account.id, actor=admin)

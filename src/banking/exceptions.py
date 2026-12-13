@@ -149,3 +149,29 @@ class PermissionDeniedError(BankingError):
 
     def __init__(self) -> None:
         super().__init__("This action requires the ADMIN role")
+
+
+# Idempotency keys (CR 12). No message holds the key: it is client input, and echoing client
+# input back in a response is avoided (the key is still shown in reprs, for debugging).
+
+
+class IdempotencyKeyReusedError(BankingError):
+    """An idempotency key was sent again with a different request (422)."""
+
+    def __init__(self) -> None:
+        super().__init__("This idempotency key was already used for a different request")
+
+
+class IdempotencyKeyInUseError(BankingError):
+    """A request with this idempotency key is still being processed (409)."""
+
+    def __init__(self) -> None:
+        super().__init__("A request with this idempotency key is still in progress; retry later")
+
+
+class TransactionNotFoundError(BankingError):
+    """No ledger entry with the given ID is stored (404)."""
+
+    def __init__(self, transaction_id: UUID) -> None:
+        super().__init__(f"Transaction {transaction_id} not found")
+        self.transaction_id = transaction_id

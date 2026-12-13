@@ -4,8 +4,8 @@
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
 > accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
 > reports), CR 09 (API foundation, errors and client endpoints), CR 10 (API for money
-> operations, statements and reports) and CR 11 (authentication and roles) are implemented; the
-> rest is planned.
+> operations, statements and reports), CR 11 (authentication and roles) and CR 12 (idempotency
+> keys) are implemented; the rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -50,17 +50,20 @@ src/banking/
 ├── statement.py             # Statement read model (one account, one period)          [sync]
 ├── report.py                # BalancesReport + ClientBalances read models             [sync]
 ├── user.py                  # User (login), Role, PasswordHash (NewType), USERNAME_PATTERN [sync]
+├── idempotency.py           # IdempotencyRecord, request_fingerprint(), key pattern, TTL [sync]
 ├── audit.py                 # AuditEntry + AuditAction                                [sync]
 ├── repositories.py          # async Protocols: ClientRepository, AccountRepository,
-│                            #   TransactionRepository (the ledger), UserRepository    [async]
+│                            #   TransactionRepository (the ledger), UserRepository,
+│                            #   IdempotencyRepository                                  [async]
 ├── unit_of_work.py          # UnitOfWork Protocol + UnitOfWorkFactory alias           [async]
 ├── in_memory/               # dict-backed implementations                             [async]
 │   ├── client_repository.py       # InMemoryClientRepository
 │   ├── account_repository.py      # InMemoryAccountRepository
 │   ├── transaction_repository.py  # InMemoryTransactionRepository
 │   ├── user_repository.py         # InMemoryUserRepository
+│   ├── idempotency_repository.py  # InMemoryIdempotencyRepository
 │   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
-├── bank.py                  # Bank: async service, per-account locks, users lock, clock [async]
+├── bank.py                  # Bank: async service, account locks, users lock, key claims [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
     ├── main.py              # lifespan (settings, Bank, first admin), create_app(), `app`
     ├── paths.py             # API_PREFIX, TOKEN_URL (no package imports: no cycles)
@@ -68,7 +71,7 @@ src/banking/
     ├── security.py          # Password type, Argon2 hashing (pwdlib), JWT (PyJWT), authenticate
     ├── dependencies.py      # get_bank, get_settings, get_current_user, require_admin (+ *Dep)
     ├── errors.py            # error codes -> RFC 9457 problem responses; OpenAPI helpers
-    ├── idempotency.py       # Idempotency-Key handling                          (CR 12)
+    ├── idempotency.py       # IdempotencyKeyHeader: the required, validated header (CR 12)
     ├── routes/              # one router per URL prefix
     │   ├── auth.py          # /auth/token: log in (OAuth2 password flow)
     │   ├── me.py            # /me, /me/accounts: the logged-in user
@@ -313,13 +316,19 @@ Details (implemented in `bank.py`, CR 05):
 - **ID type guards.** A `client_id` / `account_id` that is not a `UUID` raises
   `TypeError("client_id must be a UUID, not str")` before a unit of work opens (otherwise a string
   ID would give a misleading "not found"). Names, currencies and money are checked by `Client`
-  and `Account`, not repeated in `Bank`. `open_account` also guards `performed_by`, and the
+  and `Account`, not repeated in `Bank`, with one exception (CR 12): a call with an
+  `idempotency_key` fingerprints the money and the title, so it checks their *types* first
+  (`_require_money`, `_require_title`), and the key's form (`_require_idempotency_key`). Their
+  *rules* (positive, decimals, currency, length) are still checked by `Account`. `open_account` also guards `performed_by`, and the
   account methods guard `actor` (`TypeError("actor must be a User, not UUID")`), because nothing
   downstream checks them (a `str` would end up in the ledger). The guards run before the
   account's lock is taken, so the lock registry is only ever keyed by `UUID`s.
 - **Check order:** ID guard, then the storage lookup (`...NotFoundError`), then domain validation.
   So `open_account` with an unknown client raises `ClientNotFoundError` even if the currency or
-  initial balance is also wrong. `create_client` validates the name before opening a unit of work.
+  initial balance is also wrong. A *keyed* money call (CR 12) adds the key, money-type and
+  title-type guards after the ID, actor and same-account checks and before the lookup, so a
+  non-`Money` argument is a `TypeError` before `AccountNotFoundError` there; *unkeyed* calls
+  keep this order exactly. `create_client` validates the name before opening a unit of work.
 - **`list_accounts` checks the client:** an unknown client raises `ClientNotFoundError`; a client
   without accounts gives `[]`.
 - **Who acts (CR 11).** `get_account`, `deposit`, `withdraw`, `transfer` and `statement` take a
@@ -368,8 +377,8 @@ here. Its value in this project is learning the patterns in a codebase small eno
 
 - Repositories: clients, accounts, **transactions (the ledger)**, users, idempotency keys, audit log.
   CR 04 adds the first three as async `Protocol`s in `repositories.py`, with dict-backed
-  implementations in `in_memory/`; CR 11 adds users. Idempotency keys and audit come with CR 12
-  and 13.
+  implementations in `in_memory/`; CR 11 adds users, CR 12 idempotency records. Audit comes with
+  CR 13.
 - The ledger is **append-only**: no updates or deletes, ever. Transactions are linked to accounts
   by ID, and are not an attribute of `Account`.
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
@@ -381,7 +390,7 @@ here. Its value in this project is learning the patterns in a codebase small eno
 Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
 
 - **The unit of work owns the repositories.** Code reaches storage only as `uow.clients`,
-  `uow.accounts`, `uow.transactions` and `uow.users` (CR 11), inside an `async with uow:` block; outside a block the
+  `uow.accounts`, `uow.transactions`, `uow.users` (CR 11) and `uow.idempotency` (CR 12), inside an `async with uow:` block; outside a block the
   properties raise `RuntimeError`. So no write can bypass a unit of work.
 - **One unit of work per operation.** `Bank` (CR 05) receives a `UnitOfWorkFactory`
   (`Callable[[], UnitOfWork]`) and a clock, and calls `async with self._new_uow() as uow:` in every
@@ -403,6 +412,9 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   `ValueError`; `update` of an unknown ID raises `ClientNotFoundError` / `AccountNotFoundError`, as
   does `get`. Writes check the argument type (`TypeError`). Listing an unknown client's accounts
   gives an empty list: the repository doesn't check references, `Bank` does.
+- **Ledger lookup by ID (CR 12):** `get(transaction_id)` returns the entry (staged ones included)
+  or raises `TransactionNotFoundError`, like the other repositories' `get`. A replay reads its
+  original transaction with it.
 - **Ledger queries:** `list_by_account(account_id, *, start=None, end=None)` returns oldest first
   (equal timestamps keep append order) within the half-open range `[start, end)`. Bounds must be
   timezone-aware `datetime`s in any zone (`TypeError` / `ValueError` otherwise), and `start > end`
@@ -415,6 +427,12 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   another user, committed or staged in the same block, has the username; the check scans every
   user (O(n), fine in memory; a database would use a unique index). Users are deep-copied like
   clients.
+- **Idempotency records (CR 12):** `IdempotencyRepository` has `get(user_id, key)`, which
+  returns the record or `None` (no record is the normal case, not an error), and `save(record)`,
+  which stages it and replaces any record of the same user and key. Records are kept under
+  `(user_id, key)`, are frozen (not copied), and are never deleted: an expired one is simply
+  overwritten, because a delete through the `ChainMap` would only reach the staged layer.
+  `get` returns expired records too; expiry is `Bank`'s business, because it owns the clock.
 - `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
   names and usernames are personal data).
 
@@ -436,8 +454,9 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
 - **`deposit` / `withdraw`** take `(account_id, money, *, actor)` and return the
   `Transaction`. `actor` is keyword-only and required: with no default, no route can forget to
   pass the logged-in user (CR 06's `performed_by: UUID` became `actor: User` in CR 11). Both
-  share one private helper, `_change_balance`, which receives the unbound `Account.deposit` /
-  `Account.withdraw`.
+  share one private helper, `_change_balance`, which receives the `TransactionType` and looks
+  the unbound `Account.deposit` / `Account.withdraw` up in `_BALANCE_OPERATIONS` (since CR 12,
+  so the domain method and the fingerprint's operation name come from one value).
 - **Lock registry.** `self._locks = defaultdict(asyncio.Lock)`, read through `_lock_for(account_id)`.
   A lock is created the first time an account ID is used (no `await` between the lookup and the
   insert, so two tasks can't both create one) and is never removed: removing a lock that a
@@ -493,6 +512,16 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   around their unit of work, including the commit, so two concurrent creations of the same
   username can't both pass the uniqueness check. User creation is rare, so serialising it costs
   nothing.
+- **The idempotency claim (CR 12).** A keyed money operation *claims* `(actor.id, key)` in
+  `self._keys_in_flight`, a plain `set`, after the existence check and before the account
+  locks, and releases it after the commit. A second request with a claimed key raises
+  `IdempotencyKeyInUseError` (409) at once instead of waiting. The `in` check and the `add` have
+  no `await` between them, so two tasks can't both take a claim: the set is a complete try-lock.
+  `_claim` is a sync `@contextmanager` whose `finally` releases the claim on success, error and
+  cancellation. A claim never waits, so it can't be part of a deadlock, and the account-lock
+  order needs no new rule. It must enclose the commit, like the account lock: released earlier,
+  a retry on *another* account (another lock) could miss the record and move money twice. The
+  set holds only running requests, so it can't grow without bound.
 - **Testing the race.** The in-memory repositories never suspend, so concurrent operations
   through them run one after the other and a race test would pass without a lock. The tests inject
   a `YieldingUnitOfWork` that does `await asyncio.sleep(0)` before committing, where a database
@@ -557,6 +586,44 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   `.env`. A missing or invalid value stops startup with a `ValidationError` whose text hides the
   input (`hide_input_in_errors=True`). How to set them up: [development.md](development.md).
 - **Single instance:** unique usernames rely on `Bank`'s users lock, like the account locks.
+
+### Details (implemented, CR 12)
+
+- **Where the check runs: in `Bank`, not a middleware.** `deposit`, `withdraw` and `transfer`
+  take `idempotency_key: str | None = None`. The record (`IdempotencyRecord`: user ID, key,
+  fingerprint, transaction ID, `expires_at`) is staged in the **same unit of work** as the
+  balance updates and ledger entries, so the money and the record are stored together or not at
+  all; nothing can fall in a gap between them. A middleware would also run before
+  authentication, so it wouldn't know whose key it is. `api/idempotency.py` only declares the
+  header (`IdempotencyKeyHeader`): required, 1 to 255 visible ASCII characters (an anchored
+  `pattern` plus `max_length`), and a missing or malformed one is `422 validation_error`. The
+  three routes pass it to `Bank`. Python callers may leave it out (`None`: not idempotent).
+- **Keys are per user** (`(actor.id, key)`) and live **24 hours** from the original transaction's
+  timestamp (`IDEMPOTENCY_KEY_TTL`): at exactly `expires_at` a record has expired (`now >=
+  expires_at`), measured with `Bank`'s injectable clock. Expiry is lazy: an expired record is
+  ignored and overwritten when the key is used again.
+- **"The same request"** is compared by a SHA-256 fingerprint of the operation name (a
+  `TransactionType`; a transfer is `TRANSFER_OUT`), the account ID(s), the amount *value*
+  (`f"{amount:.2f}"`, so `10.5` equals `10.50`), the currency and, for transfers, the stripped
+  title: what the domain would store. The parts are a JSON array before hashing, so a title
+  containing a separator can't collide with another request, and `ensure_ascii` keeps the
+  payload pure ASCII (even a lone surrogate encodes). The record holds only the digest, not
+  the title.
+- **A retry with the same key and request** (within 24 hours, from the same user) returns the
+  original transaction, read back from the ledger by ID (`TransactionRepository.get`), so the
+  replayed `201` body is identical and nothing moves. **The same key with a different request**
+  raises `IdempotencyKeyReusedError` (`422 idempotency_key_reused`); the operation name is in
+  the fingerprint, so a deposit's key can't be reused for a withdrawal.
+- **Only successes are remembered.** A failed operation's unit of work is discarded, and its
+  record with it; the failure changed nothing, so a retry runs again (and may now succeed).
+  Requests rejected before `Bank` (401, 403, validation) are never remembered either.
+- **Concurrent duplicates** get `409 idempotency_key_in_use` (the claim, see
+  [Concurrency](#concurrency)). A replay still checks access first ("not yours" is "not
+  found").
+- **Order in `Bank`** for a keyed call: ID and actor guards, same-account check (transfers), the
+  key, money-type and title-type guards and the fingerprint, the existence and access check,
+  the claim, the account lock(s) and unit of work, the record lookup (replay or reused), then
+  the domain checks, the writes plus the record, the commit; locks released, then the claim.
 
 ## Closing clients and accounts
 
@@ -677,9 +744,9 @@ status's standard meaning next to what each of our codes means. Mapping happens 
 | --- | --- | --- |
 | 401 | missing, invalid or expired token; bad login | `not_authenticated` |
 | 403 | customer calling an admin endpoint | `forbidden` |
-| 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found` |
+| 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found`, `transaction_not_found` (no endpoint today) |
 | 405 | wrong HTTP method for an existing path | `method_not_allowed` |
-| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `account_not_empty`, `client_not_closed` |
+| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `idempotency_key_in_use`, `account_not_empty`, `client_not_closed` |
 | 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `invalid_username`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
 | 500 | unexpected bug (details only in the server log) | `internal_error` |
 | other | any other framework HTTP error, keeping its status | `http_error` |
@@ -705,6 +772,9 @@ BankingError
 ├── AuthenticationError        # who you are can't be established: 401 (CR 11, raised in api/)
 ├── PermissionDeniedError      # role too low: 403 (CR 11, raised in api/; not the OSError
 │                              #   builtin PermissionError)
+├── IdempotencyKeyReusedError  # key already used for a different request: 422 (CR 12)
+├── IdempotencyKeyInUseError   # a request with the key is still running: 409 (CR 12)
+├── TransactionNotFoundError   # unknown ledger entry ID: 404, no endpoint today (CR 12)
 └── (closing-related errors)   # account not empty, client not closed, already closed
 ```
 
@@ -753,6 +823,10 @@ a separate Django project) is also out of scope for now.
 | RFC 9457 problem details with a `code` | Industry standard, consistent errors; the `code` explains why. |
 | Money as JSON strings | Avoids float rounding in clients. |
 | Required Idempotency-Key on money POSTs | Retries never move money twice. |
+| Idempotency checked in `Bank`, record in the operation's unit of work (CR 12) | The record and the money are stored together or not at all; a middleware or a separate store would leave a gap, and wouldn't know the user. |
+| A claim set returns 409 for a key still in flight (CR 12) | Follows the IETF draft and Stripe; nothing waits, so no lock registry grows and no deadlock is possible. |
+| Only successful operations remembered (CR 12) | A failure changed nothing, so re-running it is safe; storing errors would need a write outside the discarded unit of work. |
+| Record holds the transaction ID and a digest, not the response (CR 12) | No personal data in a store that is never purged; the ledger stays the one source of truth, and a replay is byte-identical. |
 | Soft close; hard close anonymises | Financial records are never deleted; personal data can be. |
 | Admin audit log | Records who did which admin action. |
 | FastAPI as a thin layer; schemas separate from domain | The API can change without touching business rules, and rules are tested without HTTP. |

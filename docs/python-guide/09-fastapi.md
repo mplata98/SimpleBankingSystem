@@ -600,6 +600,46 @@ filter chain runs before `@Valid` for the same effect. (Only a body that isn't J
 rejected first.) This is current FastAPI behaviour rather than a documented promise, so a test
 pins it.
 
+### Required headers: the Idempotency-Key (CR 12)
+
+A header is a route parameter like a query parameter, declared with `Header(...)`. The three
+money routes require an `Idempotency-Key`, declared once as a type in
+[`api/idempotency.py`](../../src/banking/api/idempotency.py) and used like `BankDep`:
+
+```python
+type IdempotencyKeyHeader = Annotated[
+    str,
+    Header(
+        alias="Idempotency-Key",                 # the name clients write; lookup ignores case
+        pattern=f"^{IDEMPOTENCY_KEY_PATTERN.pattern}$",  # anchored: Pydantic's pattern searches
+        max_length=MAX_IDEMPOTENCY_KEY_LENGTH,
+        description="Required. A unique value per operation (a UUID is recommended)...",
+    ),
+]
+
+async def deposit(account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep,
+                  idempotency_key: IdempotencyKeyHeader) -> TransactionOut:
+    money = Money.parse(body.amount, body.currency)
+    transaction = await bank.deposit(account_id, money, actor=user, idempotency_key=idempotency_key)
+    return TransactionOut.from_domain(transaction)
+```
+
+- **No default makes it required.** A missing header is a `422 validation_error` whose entry has
+  `loc` `["header", "Idempotency-Key"]` and `type` `missing`, reported together with any body
+  errors. Without the `alias`, FastAPI would derive the name from the parameter
+  (`idempotency-key`) and `/docs` and the error `loc` would show that.
+- **Anchor the pattern.** Pydantic's `pattern` is a *search* (its Rust regex engine has no
+  full match), so `[!-~]{1,255}` alone would accept `"a b"` (it contains a match). `^...$` makes
+  it a full match.
+- **Why the route doesn't check the key itself.** The work, "have I seen this key, and if not,
+  move the money *and* remember the key", must be atomic, so it belongs where the unit of work
+  and the locks are: in `Bank`. A middleware would also run before authentication, so it
+  wouldn't know whose key it is. The edge only says "present and well-formed".
+- **Testing it.** Headers are a dict argument: `await api.post(path, json=body,
+  headers={"Idempotency-Key": key})`; `tests/helpers.py` has `idempotency_header()` with a fresh
+  UUID. A non-ASCII value must be sent as `bytes`, because httpx encodes `str` header values as
+  ASCII and would fail in the client before the request is sent.
+
 ### Settings from the environment
 
 The JWT key and the first admin's password are secrets: they come from environment variables,

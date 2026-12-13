@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Final, override
 from uuid import UUID
 
+from banking.exceptions import TransactionNotFoundError
 from banking.transaction import Transaction
 
 
@@ -33,6 +34,17 @@ class InMemoryTransactionRepository:
         if transaction.id in self._view:
             raise ValueError(f"Transaction {transaction.id} is already in the ledger")
         self._view[transaction.id] = transaction
+
+    async def get(self, transaction_id: UUID) -> Transaction:
+        """Return the ledger entry (frozen, so not a copy); staged entries included.
+
+        Raises:
+            TransactionNotFoundError: If no transaction has this ID.
+        """
+        try:
+            return self._view[transaction_id]
+        except KeyError:
+            raise TransactionNotFoundError(transaction_id) from None
 
     async def list_by_account(
         self,

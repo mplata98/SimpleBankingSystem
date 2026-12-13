@@ -4,9 +4,11 @@ Fixtures live in ``conftest.py``; these are ordinary functions and constants, be
 is also called inside ``@pytest.mark.parametrize`` lists, where fixtures are not available.
 """
 
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Final
+from types import TracebackType
+from typing import Final, override
 from uuid import UUID, uuid4
 
 import httpx
@@ -17,6 +19,7 @@ from banking.api.security import create_access_token, hash_password
 from banking.api.settings import Settings
 from banking.bank import Bank
 from banking.client import Client
+from banking.in_memory import InMemoryUnitOfWork
 from banking.money import Currency, Money
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
@@ -49,6 +52,20 @@ TEST_PASSWORD_HASH: Final = hash_password(TEST_PASSWORD)
 def fixed_clock() -> datetime:
     """A clock that always returns FIXED_TIME, so tests never depend on the real time."""
     return FIXED_TIME
+
+
+class SettableClock:
+    """A clock that a test can move: it returns ``now`` until the test assigns a new time.
+
+    A real clock object, not a mock: Bank calls it like any Clock (``clock()``). Expiry tests
+    move time with ``clock.now = FIXED_TIME + IDEMPOTENCY_KEY_TTL`` instead of patching datetime.
+    """
+
+    def __init__(self, now: datetime = FIXED_TIME) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
 
 
 def usd(amount: str) -> Money:
@@ -89,6 +106,14 @@ async def add_client(bank: Bank, name: str, *, username: str | None = None) -> C
     )
 
 
+def idempotency_header(key: str | None = None) -> dict[str, str]:
+    """The Idempotency-Key header the money routes require (CR 12); a fresh key by default.
+
+    A fresh UUID per call, so tests that aren't about idempotency never replay each other.
+    """
+    return {"Idempotency-Key": key if key is not None else str(uuid4())}
+
+
 def bearer(user: User, settings: Settings) -> dict[str, str]:
     """The Authorization header of a fresh access token for ``user``.
 
@@ -102,3 +127,26 @@ def bearer(user: User, settings: Settings) -> dict[str, str]:
         now=datetime.now(UTC),
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+# Moved from test_bank.py (CR 12): the API concurrency test needs it too.
+
+
+class YieldingUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork that gives other tasks a turn before committing.
+
+    The in-memory repositories never suspend, so without this every Bank operation runs to the
+    end in one go and no race can happen. A database round trip would pause here.
+    """
+
+    @override
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        # No try/finally on purpose: in a `finally`, exc_type would still be None, so a
+        # cancelled operation would commit. Cancelled here, the staged changes are dropped.
+        await asyncio.sleep(0)  # a yield point, not a delay: lets every other ready task run
+        await super().__aexit__(exc_type, exc, traceback)

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Query, status
 
 from banking.api.dependencies import BankDep, CurrentUserDep
 from banking.api.errors import problem_responses
+from banking.api.idempotency import IdempotencyKeyHeader
 from banking.api.schemas.accounts import AccountOut
 from banking.api.schemas.money import MoneyIn
 from banking.api.schemas.problems import ErrorCode
@@ -36,7 +37,8 @@ async def get_account(account_id: UUID, bank: BankDep, user: CurrentUserDep) -> 
 
 # Money routes parse the amount with Money.parse (input conversion, as in open_account), so a
 # malformed amount is a 422 before the account is looked up. The logged-in user is the actor:
-# Bank checks their access and records their ID as performed_by.
+# Bank checks their access and records their ID as performed_by. The Idempotency-Key header is
+# required (CR 12) and passed to Bank, which replays a retry instead of moving money again.
 
 
 @router.post(
@@ -47,15 +49,21 @@ async def get_account(account_id: UUID, bank: BankDep, user: CurrentUserDep) -> 
         ErrorCode.ACCOUNT_CLOSED,
         ErrorCode.INVALID_AMOUNT,
         ErrorCode.CURRENCY_MISMATCH,
+        ErrorCode.IDEMPOTENCY_KEY_REUSED,
+        ErrorCode.IDEMPOTENCY_KEY_IN_USE,
         ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def deposit(
-    account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep
+    account_id: UUID,
+    body: MoneyIn,
+    bank: BankDep,
+    user: CurrentUserDep,
+    idempotency_key: IdempotencyKeyHeader,
 ) -> TransactionOut:
-    """Add money to the account; returns the DEPOSIT transaction."""
+    """Add money to the account; returns the DEPOSIT transaction (or, on a retry, the same one)."""
     money = Money.parse(body.amount, body.currency)
-    transaction = await bank.deposit(account_id, money, actor=user)
+    transaction = await bank.deposit(account_id, money, actor=user, idempotency_key=idempotency_key)
     return TransactionOut.from_domain(transaction)
 
 
@@ -68,15 +76,23 @@ async def deposit(
         ErrorCode.INVALID_AMOUNT,
         ErrorCode.CURRENCY_MISMATCH,
         ErrorCode.INSUFFICIENT_FUNDS,
+        ErrorCode.IDEMPOTENCY_KEY_REUSED,
+        ErrorCode.IDEMPOTENCY_KEY_IN_USE,
         ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def withdraw(
-    account_id: UUID, body: MoneyIn, bank: BankDep, user: CurrentUserDep
+    account_id: UUID,
+    body: MoneyIn,
+    bank: BankDep,
+    user: CurrentUserDep,
+    idempotency_key: IdempotencyKeyHeader,
 ) -> TransactionOut:
-    """Take money out of the account; returns the WITHDRAWAL transaction."""
+    """Take money out of the account; returns the WITHDRAWAL transaction (or the same one)."""
     money = Money.parse(body.amount, body.currency)
-    transaction = await bank.withdraw(account_id, money, actor=user)
+    transaction = await bank.withdraw(
+        account_id, money, actor=user, idempotency_key=idempotency_key
+    )
     return TransactionOut.from_domain(transaction)
 
 

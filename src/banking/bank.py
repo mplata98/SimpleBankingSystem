@@ -2,6 +2,9 @@
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, Protocol, override
@@ -9,12 +12,24 @@ from uuid import UUID
 
 from banking.account import Account
 from banking.client import Client
-from banking.exceptions import AccountNotFoundError, SameAccountTransferError, UserNotFoundError
+from banking.exceptions import (
+    AccountNotFoundError,
+    IdempotencyKeyInUseError,
+    IdempotencyKeyReusedError,
+    SameAccountTransferError,
+    UserNotFoundError,
+)
+from banking.idempotency import (
+    IDEMPOTENCY_KEY_PATTERN,
+    IDEMPOTENCY_KEY_TTL,
+    IdempotencyRecord,
+    request_fingerprint,
+)
 from banking.money import Currency, Money
 from banking.report import BalancesReport, ClientBalances
 from banking.statement import Statement
-from banking.transaction import Clock, Transaction, utc_now
-from banking.unit_of_work import UnitOfWorkFactory
+from banking.transaction import Clock, Transaction, TransactionType, utc_now
+from banking.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from banking.user import USERNAME_PATTERN, PasswordHash, Role, User
 
 
@@ -36,6 +51,28 @@ class _BalanceOperation(Protocol):
     ) -> Transaction: ...
 
 
+# One table instead of two parameters that must agree: _change_balance takes the kind, and the
+# kind names both the domain method and the operation in the fingerprint. In Python a dict of
+# functions often replaces a Java strategy class.
+_BALANCE_OPERATIONS: Final[Mapping[TransactionType, _BalanceOperation]] = {
+    TransactionType.DEPOSIT: Account.deposit,
+    TransactionType.WITHDRAWAL: Account.withdraw,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _KeyedRequest:
+    """Who sent which key for which request (the fingerprint).
+
+    One value instead of a key and a fingerprint that are optional separately: the helpers take
+    ``_KeyedRequest | None``, and mypy narrows a single ``is None``.
+    """
+
+    user_id: UUID
+    key: str
+    fingerprint: str
+
+
 class Bank:
     """The bank's operations on clients, accounts and their money.
 
@@ -54,6 +91,12 @@ class Bank:
     "Not yours" raises the same AccountNotFoundError as an unknown ID. The admin methods
     (create_client, rename_client, open_account, list_clients, get_client, balances_report)
     check no role: the API guards their endpoints with the admin role.
+
+    Idempotency (CR 12): deposit, withdraw and transfer take an optional idempotency_key. A
+    keyed operation claims (actor, key) before taking the account locks, and releases it after
+    the commit; a second request with a claimed key raises IdempotencyKeyInUseError at once.
+    The record is staged in the operation's unit of work, so it is stored with the money or not
+    at all, and only successes are remembered. Unkeyed calls skip all of this.
     """
 
     def __init__(self, *, new_uow: UnitOfWorkFactory, clock: Clock = utc_now) -> None:
@@ -69,6 +112,11 @@ class Bank:
         # creation holds this one lock, around its unit of work including the commit. A lock
         # protects an invariant, not a method: create_client and create_admin both take it.
         self._users_lock: Final = asyncio.Lock()
+        # (user ID, key) of every keyed operation in progress (CR 12). A claim is checked and
+        # added with no await in between, so two tasks can't both take it: a set is a complete
+        # try-lock here. Entries are removed when the operation ends, so the set never holds
+        # more than the requests running right now.
+        self._keys_in_flight: Final[set[tuple[UUID, str]]] = set()
 
     async def create_client(
         self, name: str, *, username: str, password_hash: PasswordHash
@@ -237,40 +285,62 @@ class Bank:
             await uow.clients.get(client_id)
             return await uow.accounts.list_by_client(client_id)
 
-    async def deposit(self, account_id: UUID, money: Money, *, actor: User) -> Transaction:
+    async def deposit(
+        self, account_id: UUID, money: Money, *, actor: User, idempotency_key: str | None = None
+    ) -> Transaction:
         """Add money to the account and return the DEPOSIT transaction.
 
         The new balance and the transaction are stored together, in one unit of work. actor is
         the user making the deposit: they must be allowed to operate the account, and the
-        transaction records their ID as performed_by. The account is looked up before the money
-        is checked, so an unknown account is reported first.
+        transaction records their ID as performed_by. The account is looked up before the
+        money's rules are checked, so an unknown account is reported first.
+
+        With an idempotency_key (CR 12) the call is safe to retry: the same key with the same
+        request, from the same actor within 24 hours, returns the original transaction and
+        moves no money. Only successes are remembered, in the same unit of work as the money.
+        A keyed call checks the key's form and money's type before the account lookup.
 
         Raises:
-            TypeError: If account_id is not a UUID, actor is not a User, or money is not Money.
-            ValueError: If the clock does not return a UTC datetime.
+            TypeError: If account_id is not a UUID, actor is not a User, money is not Money,
+                or idempotency_key is neither a str nor None.
+            ValueError: If idempotency_key is not 1 to 255 visible ASCII characters, or the
+                clock does not return a UTC datetime.
             AccountNotFoundError: If no account has this ID, or actor may not operate it.
+            IdempotencyKeyInUseError: If a request with this actor's key is still running.
+            IdempotencyKeyReusedError: If this actor's key was used for a different request.
             AccountClosedError: If the account is closed.
             CurrencyMismatchError: If money is not in the account's currency.
             InvalidAmountError: If money is zero or negative, or the new balance would exceed
                 MAX_AMOUNT.
         """
-        return await self._change_balance(Account.deposit, account_id, money, actor)
+        return await self._change_balance(
+            TransactionType.DEPOSIT, account_id, money, actor, idempotency_key
+        )
 
-    async def withdraw(self, account_id: UUID, money: Money, *, actor: User) -> Transaction:
+    async def withdraw(
+        self, account_id: UUID, money: Money, *, actor: User, idempotency_key: str | None = None
+    ) -> Transaction:
         """Take money out of the account and return the WITHDRAWAL transaction.
 
-        The balance may reach exactly zero, never below. Checked and stored like deposit().
+        The balance may reach exactly zero, never below. Checked, stored and made idempotent
+        like deposit().
 
         Raises:
-            TypeError: If account_id is not a UUID, actor is not a User, or money is not Money.
-            ValueError: If the clock does not return a UTC datetime.
+            TypeError: If account_id is not a UUID, actor is not a User, money is not Money,
+                or idempotency_key is neither a str nor None.
+            ValueError: If idempotency_key is not 1 to 255 visible ASCII characters, or the
+                clock does not return a UTC datetime.
             AccountNotFoundError: If no account has this ID, or actor may not operate it.
+            IdempotencyKeyInUseError: If a request with this actor's key is still running.
+            IdempotencyKeyReusedError: If this actor's key was used for a different request.
             AccountClosedError: If the account is closed.
             CurrencyMismatchError: If money is not in the account's currency.
             InvalidAmountError: If money is zero or negative.
             InsufficientFundsError: If money is larger than the balance.
         """
-        return await self._change_balance(Account.withdraw, account_id, money, actor)
+        return await self._change_balance(
+            TransactionType.WITHDRAWAL, account_id, money, actor, idempotency_key
+        )
 
     async def transfer(
         self,
@@ -280,6 +350,7 @@ class Bank:
         *,
         actor: User,
         title: str | None = None,
+        idempotency_key: str | None = None,
     ) -> Transaction:
         """Move money between two accounts in one currency; return the sender's TRANSFER_OUT.
 
@@ -289,15 +360,24 @@ class Bank:
         receiver's balance and name); it is in the ledger. actor must be allowed to operate the
         sender; the receiver may be any account. Both entries record actor's ID as
         performed_by. Both accounts' locks are held, taken in sorted ID order, so opposite
-        transfers can't deadlock.
+        transfers can't deadlock. The accounts are looked up before the money's and title's
+        rules are checked.
+
+        With an idempotency_key the call is safe to retry, as for deposit(); a replay returns
+        the original TRANSFER_OUT. The title is compared as stored (stripped). A keyed call
+        checks the key's form, money's type and the title's type after the same-account check
+        and before the account lookups.
 
         Raises:
             TypeError: If an account ID is not a UUID, actor is not a User, money is not Money,
-                or title is neither a str nor None.
-            ValueError: If the clock does not return a UTC datetime.
+                title is neither a str nor None, or idempotency_key is neither a str nor None.
+            ValueError: If idempotency_key is not 1 to 255 visible ASCII characters, or the
+                clock does not return a UTC datetime.
             SameAccountTransferError: If from_account_id equals to_account_id.
             AccountNotFoundError: If either account does not exist, or actor may not operate
                 the sender (the sender is checked first).
+            IdempotencyKeyInUseError: If a request with this actor's key is still running.
+            IdempotencyKeyReusedError: If this actor's key was used for a different request.
             InvalidTransferTitleError: If title is empty after stripping or longer than 140
                 characters.
             AccountClosedError: If either account is closed.
@@ -313,69 +393,109 @@ class Bank:
             # Before the locks: asyncio.Lock is not reentrant, so taking this account's lock
             # twice would wait forever.
             raise SameAccountTransferError(from_account_id)
+        request: _KeyedRequest | None = None
+        if idempotency_key is not None:  # unkeyed calls keep CR 07's check order exactly
+            _require_idempotency_key(idempotency_key)
+            _require_money(money)
+            _require_title(title)  # before json.dumps sees it: a clear message, not json's
+            request = _KeyedRequest(
+                user_id=actor.id,
+                key=idempotency_key,
+                fingerprint=request_fingerprint(
+                    TransactionType.TRANSFER_OUT,
+                    str(from_account_id),
+                    str(to_account_id),
+                    *_money_parts(money),
+                    None if title is None else title.strip(),  # as the domain stores it
+                ),
+            )
         # The sender first (exists, and the actor may operate it), then the receiver (exists:
         # any account may receive money).
         await self._require_accessible(actor, from_account_id, receiver_id=to_account_id)
         # Every transfer takes the two locks in the same global order (the smaller UUID first),
         # so A->B and B->A can never each hold one lock and wait for the other: no deadlock.
         first, second = sorted((from_account_id, to_account_id))
-        # Both locks enclose the whole unit of work, including its commit (listed first, so
-        # released last), exactly as in _change_balance.
-        async with (
-            self._lock_for(first),
-            self._lock_for(second),
-            self._new_uow() as uow,
-        ):
-            sender = await uow.accounts.get(from_account_id)
-            receiver = await uow.accounts.get(to_account_id)
-            # The owners, loaded each time: each entry records its own client's current name.
-            sender_client = await uow.clients.get(sender.client_id)
-            receiver_client = await uow.clients.get(receiver.client_id)
-            # Sync domain call: every check runs before anything is staged.
-            outgoing, incoming = sender.transfer_to(
-                receiver,
-                money,
-                client=sender_client,
-                receiver_client=receiver_client,
-                performed_by=actor.id,
-                title=title,
-                clock=self._clock,
-            )
-            # Four staged writes, one commit: all or nothing.
-            await uow.accounts.update(sender)
-            await uow.accounts.update(receiver)
-            await uow.transactions.append(outgoing)
-            await uow.transactions.append(incoming)
+        # The claim encloses the locks, and both locks enclose the whole unit of work,
+        # including its commit (listed first, so released last), exactly as in _change_balance.
+        with self._claim(request):
+            async with (
+                self._lock_for(first),
+                self._lock_for(second),
+                self._new_uow() as uow,
+            ):
+                replay = await self._replay(uow, request)
+                if replay is not None:
+                    return replay  # the original TRANSFER_OUT; nothing staged
+                sender = await uow.accounts.get(from_account_id)
+                receiver = await uow.accounts.get(to_account_id)
+                # The owners, loaded each time: each entry records its own client's current name.
+                sender_client = await uow.clients.get(sender.client_id)
+                receiver_client = await uow.clients.get(receiver.client_id)
+                # Sync domain call: every check runs before anything is staged.
+                outgoing, incoming = sender.transfer_to(
+                    receiver,
+                    money,
+                    client=sender_client,
+                    receiver_client=receiver_client,
+                    performed_by=actor.id,
+                    title=title,
+                    clock=self._clock,
+                )
+                # Four staged writes and the record, one commit: all or nothing.
+                await uow.accounts.update(sender)
+                await uow.accounts.update(receiver)
+                await uow.transactions.append(outgoing)
+                await uow.transactions.append(incoming)
+                # The sender's entry: a replay must never show the receiver's balance or name.
+                await self._remember(uow, request, outgoing)
         return outgoing
 
     async def _change_balance(
         self,
-        operation: _BalanceOperation,
+        kind: TransactionType,
         account_id: UUID,
         money: Money,
         actor: User,
+        idempotency_key: str | None,
     ) -> Transaction:
         """Run one balance operation as a locked read-check-write in one unit of work."""
         _require_uuid(account_id, "account_id")
         _require_user(actor)
-        await self._require_accessible(actor, account_id)
-        # The lock encloses the whole unit of work, including its commit: context managers are
-        # entered left to right and exited right to left, so the unit of work commits first and
-        # only then is the lock released. Released any earlier, the next waiter could read the
-        # balance before this change is committed, and one of the two updates would be lost.
-        async with (
-            self._lock_for(account_id),
-            self._new_uow() as uow,
-        ):
-            account = await uow.accounts.get(account_id)  # a private copy
-            # The owner, loaded each time: the transaction records the client's current name.
-            client = await uow.clients.get(account.client_id)
-            # Sync domain call: validates, may raise; nothing is staged yet.
-            transaction = operation(
-                account, money, client=client, performed_by=actor.id, clock=self._clock
+        request: _KeyedRequest | None = None
+        if idempotency_key is not None:  # unkeyed calls keep CR 05's check order exactly
+            _require_idempotency_key(idempotency_key)
+            _require_money(money)  # the fingerprint reads money before Account does
+            request = _KeyedRequest(
+                user_id=actor.id,
+                key=idempotency_key,
+                fingerprint=request_fingerprint(kind, str(account_id), *_money_parts(money)),
             )
-            await uow.accounts.update(account)
-            await uow.transactions.append(transaction)
+        await self._require_accessible(actor, account_id)
+        # Claim first, so it is released last: only after the commit (and the lock) are done.
+        # Released any earlier, a retry could miss the record and move the money again.
+        with self._claim(request):
+            # The lock encloses the whole unit of work, including its commit: context managers
+            # are entered left to right and exited right to left, so the unit of work commits
+            # first and only then is the lock released. Released any earlier, the next waiter
+            # could read the balance before this change is committed, and one of the two
+            # updates would be lost.
+            async with (
+                self._lock_for(account_id),
+                self._new_uow() as uow,
+            ):
+                replay = await self._replay(uow, request)
+                if replay is not None:
+                    return replay  # nothing staged: the commit is a no-op
+                account = await uow.accounts.get(account_id)  # a private copy
+                # The owner, loaded each time: the transaction records the client's current name.
+                client = await uow.clients.get(account.client_id)
+                # Sync domain call: validates, may raise; nothing is staged yet.
+                transaction = _BALANCE_OPERATIONS[kind](
+                    account, money, client=client, performed_by=actor.id, clock=self._clock
+                )
+                await uow.accounts.update(account)
+                await uow.transactions.append(transaction)
+                await self._remember(uow, request, transaction)  # same unit: atomic with money
         return transaction
 
     async def statement(
@@ -463,6 +583,57 @@ class Bank:
             if receiver_id is not None:
                 await uow.accounts.get(receiver_id)
 
+    # contextlib's @contextmanager, not @asynccontextmanager: claiming never waits, and an async
+    # one would suggest that it might. The generator runs up to `yield` on entering the `with`,
+    # and the rest (here the `finally`) on leaving it.
+    @contextmanager
+    def _claim(self, request: _KeyedRequest | None) -> Iterator[None]:
+        """Hold the request's (user, key) for the block; IdempotencyKeyInUseError if taken.
+
+        No key: nothing to claim.
+        """
+        if request is None:
+            yield
+            return
+        claim = (request.user_id, request.key)
+        if claim in self._keys_in_flight:  # no await between this check and the add below
+            raise IdempotencyKeyInUseError()
+        self._keys_in_flight.add(claim)
+        try:
+            yield
+        finally:  # also on an error or a cancellation: the key is free for the next retry
+            self._keys_in_flight.remove(claim)
+
+    async def _replay(self, uow: UnitOfWork, request: _KeyedRequest | None) -> Transaction | None:
+        """The transaction an earlier request with this key made, or None if it must run now.
+
+        Raises:
+            IdempotencyKeyReusedError: If the key's live record is for a different request.
+        """
+        if request is None:
+            return None
+        record = await uow.idempotency.get(request.user_id, request.key)
+        if record is None or record.is_expired(self._clock()):
+            return None  # never used, or forgotten: an expired record is overwritten below
+        if record.fingerprint != request.fingerprint:
+            raise IdempotencyKeyReusedError()
+        return await uow.transactions.get(record.transaction_id)  # the ledger: one source of truth
+
+    async def _remember(
+        self, uow: UnitOfWork, request: _KeyedRequest | None, transaction: Transaction
+    ) -> None:
+        """Stage the record in the operation's unit of work: stored with the money or not at all."""
+        if request is None:
+            return
+        record = IdempotencyRecord(
+            user_id=request.user_id,
+            key=request.key,
+            fingerprint=request.fingerprint,
+            transaction_id=transaction.id,
+            expires_at=transaction.timestamp + IDEMPOTENCY_KEY_TTL,
+        )
+        await uow.idempotency.save(record)
+
     def _lock_for(self, account_id: UUID) -> asyncio.Lock:
         """Return the account's lock, creating it on first use.
 
@@ -504,6 +675,43 @@ def _require_str(value: str, name: str) -> None:
     """Raise TypeError if ``value`` is not a str (guards untyped callers)."""
     if not isinstance(value, str):
         raise TypeError(f"{name} must be a str, not {type(value).__name__}")
+
+
+def _require_money(money: Money) -> None:
+    """Raise TypeError if money is not Money (keyed calls: the fingerprint reads it early).
+
+    The same message as Account's check, which unkeyed calls reach after the lookup.
+    """
+    if not isinstance(money, Money):
+        raise TypeError(f"Account operations take Money, not {type(money).__name__}")
+
+
+def _require_title(title: str | None) -> None:
+    """Raise TypeError if title is neither a str nor None, with the domain's own message.
+
+    Only the type (keyed transfers fingerprint the title early): the length and emptiness rules
+    stay in Account, after the lookup. The message copies account._validated_title's.
+    """
+    if title is not None and not isinstance(title, str):
+        raise TypeError(f"Transfer title must be a str or None, not {type(title).__name__}")
+
+
+def _require_idempotency_key(key: str) -> None:
+    """Raise TypeError for a non-str, ValueError for a key that breaks the pattern.
+
+    The message never contains the key: it is client input.
+    """
+    _require_str(key, "idempotency_key")
+    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(key):
+        raise ValueError("idempotency_key must be 1 to 255 visible ASCII characters (no spaces)")
+
+
+def _money_parts(money: Money) -> tuple[str, str]:
+    """The amount as a value ("10.50" for both 10.5 and 10.50) and the currency code.
+
+    Exact: Money never has more than two decimal places, so :.2f only adds zeros.
+    """
+    return f"{money.amount:.2f}", money.currency.value
 
 
 def _as_utc(bound: datetime | None) -> datetime | None:

@@ -23,6 +23,8 @@ from banking.exceptions import (
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
+    IdempotencyKeyInUseError,
+    IdempotencyKeyReusedError,
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
@@ -30,6 +32,7 @@ from banking.exceptions import (
     InvalidUsernameError,
     PermissionDeniedError,
     SameAccountTransferError,
+    TransactionNotFoundError,
     UsernameTakenError,
     UserNotFoundError,
 )
@@ -78,6 +81,11 @@ PROBLEM_TYPES: Final[Mapping[ErrorCode, ProblemType]] = {
     ErrorCode.FORBIDDEN: ProblemType(HTTPStatus.FORBIDDEN, "Forbidden"),
     ErrorCode.INVALID_USERNAME: ProblemType(HTTPStatus.UNPROCESSABLE_ENTITY, "Invalid username"),
     ErrorCode.USERNAME_TAKEN: ProblemType(HTTPStatus.CONFLICT, "Username taken"),
+    ErrorCode.IDEMPOTENCY_KEY_REUSED: ProblemType(
+        HTTPStatus.UNPROCESSABLE_ENTITY, "Idempotency key reused"
+    ),
+    ErrorCode.IDEMPOTENCY_KEY_IN_USE: ProblemType(HTTPStatus.CONFLICT, "Idempotency key in use"),
+    ErrorCode.TRANSACTION_NOT_FOUND: ProblemType(HTTPStatus.NOT_FOUND, "Transaction not found"),
 }
 """Codes whose status and title we choose.
 
@@ -116,6 +124,10 @@ DOMAIN_ERROR_CODES: Final[Mapping[type[BankingError], ErrorCode]] = {
     PermissionDeniedError: ErrorCode.FORBIDDEN,
     InvalidUsernameError: ErrorCode.INVALID_USERNAME,
     UsernameTakenError: ErrorCode.USERNAME_TAKEN,
+    IdempotencyKeyReusedError: ErrorCode.IDEMPOTENCY_KEY_REUSED,
+    IdempotencyKeyInUseError: ErrorCode.IDEMPOTENCY_KEY_IN_USE,
+    # No request reaches it today: a record and its transaction are committed together.
+    TransactionNotFoundError: ErrorCode.TRANSACTION_NOT_FOUND,
 }
 """The code of each domain exception (exact class; a test checks that every subclass is here)."""
 

@@ -1,4 +1,4 @@
-"""Storage interfaces (repositories) for clients, accounts, the transaction ledger and users.
+"""Storage interfaces (repositories): clients, accounts, the ledger, users, idempotency records.
 
 These are ``typing.Protocol`` classes: structural interfaces. An implementation conforms by
 having matching methods, without inheriting from them (no ``implements``). mypy checks the match
@@ -15,6 +15,7 @@ from uuid import UUID
 
 from banking.account import Account
 from banking.client import Client
+from banking.idempotency import IdempotencyRecord
 from banking.transaction import Transaction
 from banking.user import User
 
@@ -102,6 +103,14 @@ class TransactionRepository(Protocol):
         """
         ...
 
+    async def get(self, transaction_id: UUID) -> Transaction:
+        """Return the ledger entry (frozen, so not a copy).
+
+        Raises:
+            TransactionNotFoundError: If no transaction has this ID.
+        """
+        ...
+
     async def list_by_account(
         self,
         account_id: UUID,
@@ -150,5 +159,28 @@ class UserRepository(Protocol):
 
         Raises:
             UserNotFoundError: If no user has this username.
+        """
+        ...
+
+
+class IdempotencyRepository(Protocol):
+    """Remembers keyed requests, per user (CR 12). Records are replaced, never deleted.
+
+    Expiry is Bank's business (it owns the clock): get() returns expired records too.
+    """
+
+    async def get(self, user_id: UUID, key: str) -> IdempotencyRecord | None:
+        """Return the user's record for key, or None if there is none.
+
+        None rather than an error, unlike the other get()s: "no record" is the normal case on
+        almost every request.
+        """
+        ...
+
+    async def save(self, record: IdempotencyRecord) -> None:
+        """Stage the record, replacing any record of the same user and key.
+
+        Raises:
+            TypeError: If record is not an IdempotencyRecord.
         """
         ...

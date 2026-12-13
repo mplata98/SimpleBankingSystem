@@ -12,6 +12,8 @@ from banking.exceptions import (
     BankingError,
     ClientNotFoundError,
     CurrencyMismatchError,
+    IdempotencyKeyInUseError,
+    IdempotencyKeyReusedError,
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
@@ -19,6 +21,7 @@ from banking.exceptions import (
     InvalidUsernameError,
     PermissionDeniedError,
     SameAccountTransferError,
+    TransactionNotFoundError,
     UsernameTakenError,
     UserNotFoundError,
 )
@@ -42,6 +45,9 @@ from banking.money import Currency, Money
         UserNotFoundError,
         AuthenticationError,
         PermissionDeniedError,
+        IdempotencyKeyReusedError,
+        IdempotencyKeyInUseError,
+        TransactionNotFoundError,
     ],
     ids=[
         "invalid_amount",
@@ -58,6 +64,9 @@ from banking.money import Currency, Money
         "user_not_found",
         "authentication",
         "permission_denied",
+        "idempotency_key_reused",
+        "idempotency_key_in_use",
+        "transaction_not_found",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -190,3 +199,27 @@ def test_permission_denied_error_message_names_the_required_role() -> None:
 def test_permission_denied_error_does_not_shadow_the_builtin() -> None:
     # The builtin PermissionError is an OSError for file permissions: a different thing.
     assert not issubclass(PermissionDeniedError, OSError)
+
+
+# CR 12: idempotency keys. No message holds the key: it is client input, not echoed back.
+
+
+def test_idempotency_key_reused_error_message_does_not_name_the_key() -> None:
+    error = IdempotencyKeyReusedError()
+
+    assert str(error) == "This idempotency key was already used for a different request"
+
+
+def test_idempotency_key_in_use_error_message_asks_for_a_retry() -> None:
+    error = IdempotencyKeyInUseError()
+
+    assert str(error) == "A request with this idempotency key is still in progress; retry later"
+
+
+def test_transaction_not_found_error_message_names_transaction_id() -> None:
+    transaction_id = uuid4()
+
+    error = TransactionNotFoundError(transaction_id)
+
+    assert str(error) == f"Transaction {transaction_id} not found"
+    assert error.transaction_id == transaction_id

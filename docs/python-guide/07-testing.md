@@ -14,7 +14,7 @@ Development agents must follow the **DO** / **DON'T** rules. It builds on
 ```
 tests/
 ├── conftest.py          # shared fixtures (client, account, storage, new_uow), found by pytest
-├── helpers.py           # shared plain helpers: usd(), FIXED_TIME, fixed_clock()
+├── helpers.py           # shared plain helpers: usd(), FIXED_TIME, fixed_clock(), SettableClock
 ├── test_client.py       # tests for src/banking/client.py
 ├── test_transaction.py  # tests for src/banking/transaction.py
 └── in_memory/           # mirrors src/banking/in_memory/
@@ -425,8 +425,21 @@ async def test_create_client_returns_active_client_with_given_name(bank: Bank) -
 to await.
 **DO** test concurrency explicitly, e.g. ten simultaneous withdrawals with `asyncio.gather`,
 and make sure the race can happen: inject a yield point (`YieldingUnitOfWork` in
-[`tests/test_bank.py`](../../tests/test_bank.py)) and check that the test fails without the
-lock (see [page 8, section 9](08-async.md#9-testing-async-code)).
+[`tests/helpers.py`](../../tests/helpers.py), moved there in CR 12 because an API test needs it
+too) and check that the test fails without the lock (see
+[page 8, section 9](08-async.md#9-testing-async-code)).
+**DO** assert exact counts when the interleaving is deterministic. Through `racing_bank`, ten
+deposits with one idempotency key always give exactly one `Transaction` and nine
+`IdempotencyKeyInUseError`s, so the test says so (`Counter(...) == {Transaction: 1,
+IdempotencyKeyInUseError: 9}`). Over HTTP the stack adds scheduling the test doesn't control,
+so `test_concurrent_requests_with_one_key_deposit_once` checks only the guarantee: exactly one
+new ledger entry, every status 201 or 409, and every 201 body equal.
+**DO** move time with a clock the test controls when a rule depends on elapsed time.
+`SettableClock` in [`tests/helpers.py`](../../tests/helpers.py) is a tiny class with a public
+`now` and a `__call__`, so `Bank` calls it like any clock; the 24-hour expiry tests move it with
+`clock.now = FIXED_TIME + IDEMPOTENCY_KEY_TTL` and check both sides of the boundary (one
+microsecond before replays, exactly 24 hours runs again). A real object, not a mock, and no
+patching of `datetime`.
 **DO** make a fixture `async def` when its setup awaits: `opened_account` in `tests/conftest.py`
 opens an account through `bank`. Annotate it with what it returns (`-> Account`), not a coroutine
 type.
@@ -478,7 +491,8 @@ of `usefixtures` marks is not something to rely on.)
 ```
 tests/
 ├── conftest.py               # all shared fixtures, including `app`, `api`, `customer_api`, ...
-├── helpers.py                # plain helpers: assert_problem(), add_client(), bearer(), TEST_*
+├── helpers.py                # plain helpers: assert_problem(), add_client(), bearer(),
+│                             #   idempotency_header(), YieldingUnitOfWork, TEST_*
 ├── test_client.py            # sync domain tests
 ├── test_bank.py              # async service tests
 └── api/                      # HTTP tests via httpx.AsyncClient
@@ -492,6 +506,7 @@ tests/
     ├── test_api_clients.py       # /clients endpoints   (src/banking/api/routes/clients.py)
     ├── test_api_accounts.py      # /accounts endpoints  (src/banking/api/routes/accounts.py)
     ├── test_api_transfers.py     # /transfers endpoint  (src/banking/api/routes/transfers.py)
+    ├── test_api_idempotency.py   # the Idempotency-Key header (src/banking/api/idempotency.py)
     └── test_api_admin.py         # /admin endpoints     (src/banking/api/routes/admin.py)
 ```
 

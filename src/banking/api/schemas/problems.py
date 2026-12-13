@@ -33,6 +33,10 @@ class ErrorCode(StrEnum):
     FORBIDDEN = "forbidden"
     INVALID_USERNAME = "invalid_username"
     USERNAME_TAKEN = "username_taken"
+    # Idempotency keys and the ledger (CR 12).
+    IDEMPOTENCY_KEY_REUSED = "idempotency_key_reused"
+    IDEMPOTENCY_KEY_IN_USE = "idempotency_key_in_use"
+    TRANSACTION_NOT_FOUND = "transaction_not_found"
 
 
 class FieldError(BaseModel):

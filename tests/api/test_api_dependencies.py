@@ -27,6 +27,7 @@ from helpers import (
     TEST_SECRET_KEY,
     assert_problem,
     bearer,
+    idempotency_header,
 )
 
 
@@ -274,7 +275,7 @@ async def test_lifespan_creates_the_admin_from_the_environment() -> None:
         deposit = await api.post(
             f"/api/v1/accounts/{account.json()['id']}/deposits",
             json={"amount": "10.00", "currency": "USD"},
-            headers=as_ann,
+            headers=as_ann | idempotency_header(),
         )
 
     assert client.status_code == account.status_code == deposit.status_code == 201

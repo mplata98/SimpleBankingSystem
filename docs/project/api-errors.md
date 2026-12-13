@@ -49,10 +49,14 @@ When a request has more than one problem, the first check that fails decides the
 
 1. A body that isn't valid JSON: `422 validation_error`, even without a token.
 2. The bearer token (`401 not_authenticated`), then the role (`403 forbidden`).
-3. Path, query and body validation (`422 validation_error`).
+3. Path, query, header and body validation, all reported together in one
+   `422 validation_error` (so a missing `Idempotency-Key` and a bad body are listed side by side).
 4. The amount text (`422 invalid_amount`).
 5. The business rules, in the order each endpoint documents (for example "unknown account" before
-   "wrong currency").
+   "wrong currency"). For the three money endpoints, the idempotency checks run after "unknown
+   account": first [`idempotency_key_in_use`](#idempotency_key_in_use) (another request with the
+   key is still running), then, once the account is locked, a replay of the original response or
+   [`idempotency_key_reused`](#idempotency_key_reused), and only then the money rules.
 
 So an anonymous `POST /api/v1/clients` with an invalid body is a 401, and a customer's is a 403:
 the schema of an admin endpoint is not reported to people who may not call it.
@@ -127,6 +131,16 @@ admin may use any account.
   receiver; the sender is checked first).
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f not found`
 
+### `transaction_not_found`
+
+No ledger entry has that ID. **Not returned by any endpoint today.** The code exists because
+every domain error has one: the ledger's lookup by ID (used to replay an idempotent request)
+raises it for an unknown ID. A replay can't reach it, because a remembered request and its
+transaction are stored together, and the ledger never deletes anything.
+
+- **Returned by:** no endpoint today.
+- **Example `detail`:** `Transaction 5d0c7a3e-2b1f-4e8d-9a6c-3f7b2e1d4c5a not found`
+
 ## 405 Method Not Allowed
 
 **Standard meaning:** the URL exists, but not with this HTTP method (for example `DELETE` where
@@ -177,6 +191,20 @@ Another user already has this username. Usernames are compared without regard to
 - **Returned by:** `POST /api/v1/clients` (nothing is stored: neither the client nor its login).
 - **Example `detail`:** `Username is already taken`
 
+### `idempotency_key_in_use`
+
+Another request with the same `Idempotency-Key` (from the same user) is still being processed.
+Nothing was done for this request. Wait briefly and send it again: once the first request has
+finished, the retry gets the definitive answer, either the original response (a replay) or
+[`idempotency_key_reused`](#idempotency_key_reused).
+
+While the first request runs, this code wins even over a different body, because it isn't known
+yet what the first request will do.
+
+- **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
+  `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers`.
+- **Example `detail`:** `A request with this idempotency key is still in progress; retry later`
+
 ## 422 Unprocessable Content
 
 **Standard meaning:** the request reached a real endpoint, but its content can't be accepted
@@ -191,6 +219,10 @@ The request doesn't have the shape the endpoint expects, so it was rejected befo
 rule ran. Examples: a required field is missing, a field has the wrong JSON type, an unknown
 field was sent (often a typo such as `initial_balanse`), an amount is not decimal text, a
 currency is not `USD`, `EUR` or `PLN`, or an ID in the URL is not a UUID.
+
+For the three money endpoints (deposits, withdrawals, transfers) it also covers the
+`Idempotency-Key` header: missing (`loc` `["header", "Idempotency-Key"]`, `type` `missing`), or
+not 1 to 255 visible ASCII characters (`string_pattern_mismatch`, or `string_too_long` above 255).
 
 For the statement's `from` and `to` query parameters it also covers: a bound without a time zone
 (including a date without a time, such as `2026-01-01`), text that is not a datetime, a bound
@@ -274,6 +306,21 @@ The transfer names the same account as sender and receiver.
 
 - **Returned by:** `POST /api/v1/transfers`.
 - **Example `detail`:** `Cannot transfer from account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f to itself`
+
+### `idempotency_key_reused`
+
+The `Idempotency-Key` was already used, by the same user within the last 24 hours, for a
+**different** request: another amount, currency, account, title, or another endpoint (a key
+used for a deposit can't be reused for a withdrawal). Use a new key for a new operation.
+
+"The same request" means the same operation as it would be stored: `"10.5"` and `"10.50"` are
+the same amount, a title is compared without its surrounding spaces, and the order of JSON
+fields doesn't matter. Only successful requests are remembered: a request that failed (for
+example with `insufficient_funds`) changed nothing, so a retry with its key runs again.
+
+- **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
+  `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers`.
+- **Example `detail`:** `This idempotency key was already used for a different request`
 
 ## 500 Internal Server Error
 
