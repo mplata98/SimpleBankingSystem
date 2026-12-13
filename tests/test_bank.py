@@ -24,11 +24,13 @@ from banking.exceptions import (
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
+    InvalidTransferTitleError,
+    SameAccountTransferError,
 )
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency, Money
 from banking.repositories import AccountRepository, TransactionRepository
-from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType
+from banking.transaction import MAX_TITLE_LENGTH, SYSTEM_USER_ID, Transaction, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
 from helpers import FIXED_TIME, fixed_clock, usd
 
@@ -121,6 +123,82 @@ class CrashingAccountUpdatesUnitOfWork(InMemoryUnitOfWork):
     def accounts(self) -> AccountRepository:  # Protocol type: mypy checks the fake
         # super().accounts runs the parent's getter: the real staged-plus-committed view.
         return CrashingAccountUpdates(super().accounts)
+
+
+# For transfers (CR 07): fail the N-th write of the whole operation, for N = 1 to 4. The counter
+# is shared by every unit of work the factory makes, so "write 3 fails" means write 3 of the
+# operation even if a (wrong) Bank split it over two units of work: the test then fails because
+# half the transfer was stored, not through a confusing DID NOT RAISE.
+
+
+class WriteCounter:
+    """Counts storage writes across units of work and fails the ``fail_at``-th one."""
+
+    def __init__(self, fail_at: int) -> None:
+        self._fail_at: Final = fail_at
+        self._count = 0
+
+    def tick(self) -> None:
+        self._count += 1
+        if self._count == self._fail_at:
+            raise SimulatedCrashError
+
+
+class CountingAccounts:
+    """An AccountRepository that counts add() and update() with a WriteCounter."""
+
+    def __init__(self, inner: AccountRepository, writes: WriteCounter) -> None:
+        self._inner: Final = inner
+        self._writes: Final = writes
+
+    async def add(self, account: Account) -> None:
+        self._writes.tick()
+        await self._inner.add(account)
+
+    async def get(self, account_id: UUID) -> Account:
+        return await self._inner.get(account_id)
+
+    async def update(self, account: Account) -> None:
+        self._writes.tick()
+        await self._inner.update(account)
+
+    async def list_by_client(self, client_id: UUID) -> list[Account]:
+        return await self._inner.list_by_client(client_id)
+
+
+class CountingLedger:
+    """A TransactionRepository that counts append() with a WriteCounter."""
+
+    def __init__(self, inner: TransactionRepository, writes: WriteCounter) -> None:
+        self._inner: Final = inner
+        self._writes: Final = writes
+
+    async def append(self, transaction: Transaction) -> None:
+        self._writes.tick()
+        await self._inner.append(transaction)
+
+    async def list_by_account(
+        self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
+    ) -> list[Transaction]:
+        return await self._inner.list_by_account(account_id, start=start, end=end)
+
+
+class CountingUnitOfWork(InMemoryUnitOfWork):
+    """An InMemoryUnitOfWork whose account and ledger writes go through a shared WriteCounter."""
+
+    def __init__(self, storage: InMemoryStorage, *, writes: WriteCounter) -> None:
+        super().__init__(storage)
+        self._writes: Final = writes
+
+    @property
+    @override
+    def accounts(self) -> AccountRepository:  # Protocol type: mypy checks the fake
+        return CountingAccounts(super().accounts, self._writes)
+
+    @property
+    @override
+    def transactions(self) -> TransactionRepository:
+        return CountingLedger(super().transactions, self._writes)
 
 
 # Fakes for the concurrency tests. The in-memory repositories are `async def` but never
@@ -840,3 +918,305 @@ async def test_operation_on_another_account_does_not_wait_for_a_locked_account(
 
     assert (await bank.get_account(opened_account.id)).balance == usd("90.00")
     assert (await bank.get_account(second.id)).balance == usd("110.00")
+
+
+# Transfers (CR 07). The sender is `opened_account` (Ann Smith), the receiver `other_account`
+# (Ben Jones); both start with 100.00 USD.
+
+
+@pytest.fixture
+async def other_account(bank: Bank) -> Account:
+    """Ben Jones's USD account, opened through ``bank`` with 100.00 USD."""
+    client = await bank.create_client("Ben Jones")
+    return await bank.open_account(client.id, Currency.USD, usd("100.00"))
+
+
+async def test_transfer_moves_money_and_returns_outgoing_entry(
+    bank: Bank, opened_account: Account, other_account: Account
+) -> None:
+    user_id = uuid4()
+
+    outgoing = await bank.transfer(
+        opened_account.id, other_account.id, usd("30.00"), performed_by=user_id
+    )
+
+    assert outgoing.type is TransactionType.TRANSFER_OUT
+    assert outgoing.account_id == opened_account.id
+    assert outgoing.balance_after == usd("70.00")
+    assert outgoing.performed_by == user_id
+    assert outgoing.timestamp == FIXED_TIME
+    assert (await bank.get_account(opened_account.id)).balance == usd("70.00")
+    assert (await bank.get_account(other_account.id)).balance == usd("130.00")
+
+
+async def test_transfer_records_double_entry_in_both_ledgers(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, other_account: Account
+) -> None:
+    outgoing = await bank.transfer(
+        opened_account.id, other_account.id, usd("30.00"), performed_by=SYSTEM_USER_ID, title="Rent"
+    )
+
+    async with new_uow() as uow:
+        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
+        receiver_ledger = await uow.transactions.list_by_account(other_account.id)
+    assert len(sender_ledger) == 2  # the opening deposit, then the TRANSFER_OUT
+    assert sender_ledger[-1] == outgoing
+    assert len(receiver_ledger) == 2
+    incoming = receiver_ledger[-1]
+    assert incoming.type is TransactionType.TRANSFER_IN
+    assert incoming.transfer_id == outgoing.transfer_id
+    assert incoming.title == "Rent"
+    assert incoming.client_name == "Ben Jones"
+    assert incoming.balance_after == usd("130.00")
+
+
+@pytest.mark.parametrize(
+    ("receiver_currency", "money", "title", "error", "message"),
+    [
+        (
+            Currency.EUR,
+            usd("10.00"),
+            None,
+            CurrencyMismatchError,
+            "Currency mismatch: cannot combine EUR with USD",
+        ),
+        (
+            Currency.USD,
+            Money(Decimal("10.00"), Currency.EUR),
+            None,
+            CurrencyMismatchError,
+            "Currency mismatch: cannot combine USD with EUR",
+        ),
+        (
+            Currency.USD,
+            usd("0.00"),
+            None,
+            InvalidAmountError,
+            "Invalid amount 0.00 USD: must be positive",
+        ),
+        (
+            Currency.USD,
+            usd("100.01"),
+            None,
+            InsufficientFundsError,
+            "Insufficient funds: requested 100.01 USD, balance is 100.00 USD",
+        ),
+        (
+            Currency.USD,
+            usd("10.00"),
+            "x" * (MAX_TITLE_LENGTH + 1),
+            InvalidTransferTitleError,
+            "Invalid transfer title: must be at most 140 characters",
+        ),
+    ],
+    ids=[
+        "receiver-other-currency",
+        "money-other-currency",
+        "zero-amount",
+        "more-than-balance",
+        "title-too-long",
+    ],
+)
+async def test_transfer_with_invalid_input_raises_and_stores_nothing(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    receiver_currency: Currency,
+    money: Money,
+    title: str | None,
+    error: type[BankingError],
+    message: str,
+) -> None:
+    client = await bank.create_client("Ben Jones")
+    zero = Money(Decimal("0.00"), receiver_currency)
+    receiver = await bank.open_account(client.id, receiver_currency, zero)
+
+    with pytest.raises(error, match=re.escape(message)):
+        await bank.transfer(
+            opened_account.id, receiver.id, money, performed_by=SYSTEM_USER_ID, title=title
+        )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(receiver.id)).balance == zero
+    async with new_uow() as uow:
+        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
+        receiver_ledger = await uow.transactions.list_by_account(receiver.id)
+    assert len(sender_ledger) == 1  # only the opening deposit
+    assert receiver_ledger == []  # a zero opening balance records nothing
+
+
+async def test_transfer_to_same_account_raises_and_stores_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+) -> None:
+    # A hang guard: the same asyncio.Lock taken twice would wait forever (it is not reentrant).
+    async with asyncio.timeout(1):
+        with pytest.raises(
+            SameAccountTransferError,
+            match=re.escape(f"Cannot transfer from account {opened_account.id} to itself"),
+        ):
+            await bank.transfer(
+                opened_account.id, opened_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+            )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert len(ledger) == 1
+
+
+@pytest.mark.parametrize("side", ["sender", "receiver"])
+async def test_transfer_with_closed_account_raises_and_stores_nothing(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    other_account: Account,
+    side: str,
+) -> None:
+    closed_id = {"sender": opened_account.id, "receiver": other_account.id}[side]
+    # Close it through storage: status is a plain attribute until CR 14 adds close().
+    async with new_uow() as uow:
+        stored = await uow.accounts.get(closed_id)
+        stored.status = AccountStatus.CLOSED
+        await uow.accounts.update(stored)
+
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed_id} is closed")):
+        await bank.transfer(
+            opened_account.id, other_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+        )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(other_account.id)).balance == usd("100.00")
+    async with new_uow() as uow:
+        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
+        receiver_ledger = await uow.transactions.list_by_account(other_account.id)
+    assert len(sender_ledger) == len(receiver_ledger) == 1
+
+
+@pytest.mark.parametrize("side", ["sender", "receiver"])
+async def test_transfer_with_unknown_account_raises_account_not_found(
+    bank: Bank, opened_account: Account, other_account: Account, side: str
+) -> None:
+    unknown_id = uuid4()
+    source, target = {
+        "sender": (unknown_id, other_account.id),
+        "receiver": (opened_account.id, unknown_id),
+    }[side]
+
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {unknown_id} not found")):
+        await bank.transfer(source, target, usd("10.00"), performed_by=SYSTEM_USER_ID)
+
+
+@pytest.mark.parametrize("name", ["from_account_id", "to_account_id", "performed_by"])
+async def test_transfer_with_string_id_raises_type_error(
+    bank: Bank, opened_account: Account, other_account: Account, name: str
+) -> None:
+    valid = {
+        "from_account_id": opened_account.id,
+        "to_account_id": other_account.id,
+        "performed_by": SYSTEM_USER_ID,
+    }
+    arguments = valid | {name: str(valid[name])}
+    # Callable[..., ...] lets the test pass a str without a type: ignore.
+    transfer: Callable[..., Awaitable[Transaction]] = bank.transfer
+
+    with pytest.raises(TypeError, match=re.escape(f"{name} must be a UUID, not str")):
+        await transfer(money=usd("10.00"), **arguments)
+
+
+@pytest.mark.parametrize(
+    "fail_at", [1, 2, 3, 4], ids=["first-write", "second-write", "third-write", "fourth-write"]
+)
+async def test_transfer_stores_nothing_when_any_write_fails(
+    bank: Bank,
+    storage: InMemoryStorage,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    other_account: Account,
+    fail_at: int,
+) -> None:
+    # The fixtures opened both accounts through `bank`, so their writes were not counted.
+    writes = WriteCounter(fail_at)
+    crashing_bank = Bank(
+        new_uow=lambda: CountingUnitOfWork(storage, writes=writes), clock=fixed_clock
+    )
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.transfer(
+            opened_account.id, other_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+        )
+
+    # All four writes were staged in one unit of work, so a failure at any of them stores none.
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(other_account.id)).balance == usd("100.00")
+    async with new_uow() as uow:
+        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
+        receiver_ledger = await uow.transactions.list_by_account(other_account.id)
+    assert len(sender_ledger) == len(receiver_ledger) == 1
+
+
+# Transfer concurrency. Both tests use `racing_bank`: through the plain `bank` nothing suspends,
+# so even locks in request order (or no locks at all) could neither deadlock nor race.
+
+
+async def test_concurrent_opposite_transfers_do_not_deadlock(
+    bank: Bank,
+    racing_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    other_account: Account,
+) -> None:
+    pairs = ((opened_account.id, other_account.id), (other_account.id, opened_account.id))
+
+    # A hang guard: a deadlock fails the test instead of freezing the suite.
+    async with asyncio.timeout(1):
+        await asyncio.gather(
+            *(
+                racing_bank.transfer(source, target, usd("1.00"), performed_by=SYSTEM_USER_ID)
+                for _ in range(50)
+                for source, target in pairs
+            )
+        )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(other_account.id)).balance == usd("100.00")
+    async with new_uow() as uow:
+        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert Counter(transaction.type for transaction in sender_ledger) == {
+        TransactionType.DEPOSIT: 1,
+        TransactionType.TRANSFER_OUT: 50,
+        TransactionType.TRANSFER_IN: 50,
+    }
+
+
+@pytest.mark.parametrize(
+    ("deposit_into", "sender_balance", "receiver_balance"),
+    [("sender", "100.00", "200.00"), ("receiver", "0.00", "300.00")],
+    ids=["sender", "receiver"],
+)
+async def test_concurrent_transfers_and_deposits_lose_no_update(
+    bank: Bank,
+    racing_bank: Bank,
+    opened_account: Account,
+    other_account: Account,
+    deposit_into: str,
+    sender_balance: str,
+    receiver_balance: str,
+) -> None:
+    deposit_id = {"sender": opened_account.id, "receiver": other_account.id}[deposit_into]
+
+    async with asyncio.timeout(1):
+        await asyncio.gather(
+            *(
+                racing_bank.transfer(
+                    opened_account.id, other_account.id, usd("10.00"), performed_by=SYSTEM_USER_ID
+                )
+                for _ in range(10)
+            ),
+            *(
+                racing_bank.deposit(deposit_id, usd("10.00"), performed_by=SYSTEM_USER_ID)
+                for _ in range(10)
+            ),
+        )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd(sender_balance)
+    assert (await bank.get_account(other_account.id)).balance == usd(receiver_balance)

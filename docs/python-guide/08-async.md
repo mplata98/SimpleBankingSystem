@@ -216,6 +216,60 @@ each account gets its lock the first time it is used. Java developers reach for
 that takes the same lock waits for itself forever. Inside a locked block, call the synchronous
 `Account` methods directly, never `self.deposit` / `self.withdraw`.
 
+**Two locks: always in the same order.** A transfer changes two accounts, so it must hold both
+accounts' locks. Taking them in the order the caller names them looks harmless:
+
+```python
+# DON'T: take the two locks in request order
+async with (
+    self._lock_for(from_account_id),
+    self._lock_for(to_account_id),
+    self._new_uow() as uow,
+):
+    ...
+```
+
+Run A→B and B→A transfers concurrently and this deadlocks. Step by step: T1 (A→B) holds A and B
+and pauses at its commit. T2 (B→A) queues on B; T3 (A→B) queues on A. T1 releases B, then A, and
+wakes the first waiter of each. T2 takes B and asks for A, but A is already promised to T3. T3
+takes A and asks for B. Now T2 holds B and waits for A, while T3 holds A and waits for B: a
+**circular wait**, and neither ever moves again. It happens every time, not by bad luck: CPython's
+`asyncio.Lock` is *fair*. `release` wakes the first waiter, and `acquire` refuses a free lock
+while a woken waiter is still queued, so a newcomer can't jump the queue (see `acquire` in
+CPython's [`asyncio/locks.py`](https://github.com/python/cpython/blob/3.12/Lib/asyncio/locks.py),
+the oldest version this project supports). This project's tests reproduce it on Python 3.14.
+
+The fix is to give every lock a place in one global order and have every caller take its locks in
+that order. Then a task waiting for the "larger" lock already holds the "smaller" one, so no
+task can hold the larger one while waiting for the smaller: no cycle can form. Any total order
+works, as long as everyone uses the same one. A `UUID` is orderable (it compares by its 128-bit
+integer), so `sorted()` is the whole implementation, from `Bank.transfer` in
+[`bank.py`](../../src/banking/bank.py) (CR 07):
+
+```python
+if from_account_id == to_account_id:
+    # Before the locks: asyncio.Lock is not reentrant, so taking this account's lock
+    # twice would wait forever.
+    raise SameAccountTransferError(from_account_id)
+# Every transfer takes the two locks in the same global order (the smaller UUID first),
+# so A->B and B->A can never each hold one lock and wait for the other: no deadlock.
+first, second = sorted((from_account_id, to_account_id))
+# Both locks enclose the whole unit of work, including its commit (listed first, so
+# released last), exactly as in _change_balance.
+async with (
+    self._lock_for(first),
+    self._lock_for(second),
+    self._new_uow() as uow,
+):
+    ...
+```
+
+- **DO** check "same account" *before* locking. With one account named twice, both versions
+  above take the same lock twice, and a non-reentrant lock waits for itself forever.
+- Java Concurrency in Practice teaches the same trick, ordering by `System.identityHashCode`;
+  here the ID is already orderable. Java's locks are reentrant, so the same-account case would
+  not hang there, but moving money from an account to itself would still be a logic bug.
+
 ---
 
 ## 6. Never block the event loop
@@ -461,6 +515,36 @@ Two more tools in that test:
 - **`asyncio.timeout(1)` as a hang guard.** A broken lock (never released, or one lock shared by
   every account) would otherwise hang the test suite instead of failing it. It is an upper bound,
   not a wait: the test passes in milliseconds.
+
+**A deadlock test needs a yield point too.** The transfer test from `tests/test_bank.py`
+(shortened) runs 50 transfers each way at once:
+
+```python
+async def test_concurrent_opposite_transfers_do_not_deadlock(
+    bank: Bank, racing_bank: Bank, opened_account: Account, other_account: Account
+) -> None:
+    pairs = ((opened_account.id, other_account.id), (other_account.id, opened_account.id))
+
+    # A hang guard: a deadlock fails the test instead of freezing the suite.
+    async with asyncio.timeout(1):
+        await asyncio.gather(
+            *(
+                racing_bank.transfer(source, target, usd("1.00"), performed_by=SYSTEM_USER_ID)
+                for _ in range(50)
+                for source, target in pairs
+            )
+        )
+
+    assert (await bank.get_account(opened_account.id)).balance == usd("100.00")
+    assert (await bank.get_account(other_account.id)).balance == usd("100.00")
+```
+
+`asyncio.timeout(1)` turns a deadlock into a failing test (`TimeoutError`) instead of a frozen
+suite. With the locks in request order this test fails every time; with sorted locks it passes
+in milliseconds. It must use `racing_bank`: through the plain `bank` a free `asyncio.Lock` is
+taken without suspending and nothing else suspends either, so every transfer runs start to finish
+in one go and even request-order locks pass. The balance assertions also catch a transfer that
+holds only one of the two locks.
 
 **DO** test synchronous domain classes with ordinary sync tests; only the async layers need
 async tests.

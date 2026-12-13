@@ -2,7 +2,8 @@
 
 > **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
 > transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
-> accounts) and CR 06 (deposits and withdrawals) are implemented; the rest is planned.
+> accounts), CR 06 (deposits and withdrawals) and CR 07 (transfers) are implemented; the rest
+> is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -116,9 +117,9 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     comes with CR 15. It is a plain attribute for now; CR 14 can turn it into a read-only
     property when it adds `close()`, without changing any reader.
 - **Account:** one currency. A client may have several accounts, including several in the same
-  currency. `balance` is a read-only `@property`. `deposit()` and `withdraw()` change it and
-  **return** a `Transaction`. They don't store history. Details (implemented in `account.py`,
-  CR 03):
+  currency. `balance` is a read-only `@property`. `deposit()`, `withdraw()` and `transfer_to()`
+  change it and **return** the `Transaction`(s). They don't store history. Details (implemented
+  in `account.py`, CR 03 and CR 07):
   - **A plain class with `__slots__`**, an entity like `Client` (identity equality). `id` (a
     `uuid4`), `client_id` and `currency` are `Final`. There is no history attribute, and
     `__slots__` makes that structural.
@@ -135,7 +136,18 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     withdrawal may take the balance to exactly zero.
   - **Build first, assign last:** every check, and building the `Transaction` (including calling
     the clock), happens before the balance changes, so any failure leaves the account unchanged
-    with nothing to roll back. The private `_record()` is the only code that writes the balance.
+    with nothing to roll back. The private `_entry()` builds a ledger entry without changing
+    anything; `_record()` (deposit, withdraw) and `transfer_to()` are the only code that writes
+    the balance, always as the last step.
+  - **`transfer_to(receiver, money, *, client, receiver_client, performed_by, title=None,
+    clock)`** returns `(outgoing, incoming)`. Check order: receiver type (`TypeError`), same
+    account (`SameAccountTransferError`), title, then the sender's usual checks (money type,
+    client, closed, currency, positive), then the receiver's (client, closed, currency), then
+    funds (`InsufficientFundsError`), then the receiver's new balance (`InvalidAmountError`
+    above `MAX_AMOUNT`). Build first, assign last covers *both* accounts: both new balances are
+    computed and both entries built before either balance is assigned, so a full receiver
+    leaves the sender untouched. Inside `Account`'s own methods `receiver._balance` is fine: a
+    leading underscore means "internal to this class", not "this instance".
 - **Opening balance:** an initial balance > 0 is recorded as an opening `DEPOSIT`. Invariant:
   **balance == sum of the account's ledger entries.** `Account(client_id, currency)` creates an
   empty account (no transaction); the alternative constructor
@@ -160,7 +172,21 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - Until authentication (CR 11), callers pass `SYSTEM_USER_ID` (the nil UUID, in
     `transaction.py`) as `performed_by`.
 - **Transfer:** double entry: a `TRANSFER_OUT` and a `TRANSFER_IN` sharing one `transfer_id`. Same
-  currency only, to any open account. Optional title, max 140 characters.
+  currency only, to any open account. Optional title, max 140 characters. Details (implemented in
+  `account.py` and `bank.py`, CR 07):
+  - **One timestamp and one `transfer_id`:** the clock is called once and `uuid4()` once, and
+    both entries use them, so the two halves of one transfer never show different times.
+  - **`performed_by` is the same on both entries:** the user who made the transfer. The
+    receiver's owner did nothing.
+  - **Title rules** (the `Client` name rules): surrounding whitespace is stripped; empty after
+    stripping or longer than `MAX_TITLE_LENGTH` (140, in `transaction.py`) raises
+    `InvalidTransferTitleError`; anything other than `str` / `None` raises `TypeError`. The
+    message never contains the title (free text, may hold personal data).
+  - **`Bank.transfer(from_account_id, to_account_id, money, *, performed_by, title=None)`
+    returns only the sender's `TRANSFER_OUT`.** It carries the `transfer_id`; the `TRANSFER_IN`
+    holds the receiver's balance and name, which the sender must not see, so it stays in the
+    ledger. CR 10's criterion reads "returns both transactions / the transfer ID (201)"; this
+    satisfies the transfer-ID reading (the owner may decide otherwise there).
 - **Statement:** per account, optional date range, opening balance, transactions oldest first,
   totals in and out, closing balance. There is no combined cross-currency statement.
 - **Time** comes from an injectable `clock: Callable[[], datetime]` (the `Clock` type alias in
@@ -286,7 +312,7 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
 - **Single server instance only** (owner's decision): in-memory locks don't work across processes.
   Multi-instance safety would need database-level locking and is out of scope.
 
-Details (implemented in `bank.py`, CR 06):
+Details (implemented in `bank.py`, CR 06 and CR 07):
 
 - **`deposit` / `withdraw`** take `(account_id, money, *, performed_by)` and return the
   `Transaction`. `performed_by` is keyword-only and required: both IDs are `UUID`s, so a
@@ -310,8 +336,24 @@ Details (implemented in `bank.py`, CR 06):
   is tied to the loop it is first contended in). Two `Bank` objects over one storage would not
   share locks.
 - **`asyncio.Lock` is not reentrant.** A `Bank` method holding an account's lock must never call
-  another lock-taking method for the same account (it would wait for itself forever). CR 07's
-  transfer calls the `Account` methods directly inside its own locked block.
+  another lock-taking method for the same account (it would wait for itself forever). The
+  transfer calls `Account.transfer_to` directly inside its own locked block, never
+  `self.withdraw` / `self.deposit`.
+- **Transfers: same account first, then two sorted locks.** `Bank.transfer` checks
+  `from_account_id == to_account_id` *before* taking any lock (raising
+  `SameAccountTransferError`), because the same non-reentrant lock taken twice would hang. Then
+  `first, second = sorted((from_account_id, to_account_id))` and one
+  `async with (self._lock_for(first), self._lock_for(second), self._new_uow() as uow):`, so both
+  locks enclose the commit. Check order: ID guards, same account, locks, unit of work, sender
+  lookup, receiver lookup, owner lookups, domain checks (an unknown sender is reported before an
+  unknown receiver, both before invalid money or title).
+- **Why sorted order prevents deadlock.** A deadlock needs a cycle: T1 holds A and waits for B
+  while T2 holds B and waits for A. When every transfer takes the smaller `UUID` first, a task
+  waiting for the larger lock already holds the smaller one, so nobody can hold the larger lock
+  while waiting for the smaller: no cycle can form. Any total order works as long as every caller
+  uses the same one; `UUID`s are orderable, so `sorted()` is the whole implementation.
+- **All four writes in one unit of work.** Both balance updates and both ledger entries are
+  staged in one block and applied in one commit, so a failure at any of them stores nothing.
 - **Testing the race.** The in-memory repositories never suspend, so concurrent operations
   through them run one after the other and a race test would pass without a lock. The tests inject
   a `YieldingUnitOfWork` that does `await asyncio.sleep(0)` before committing, where a database
@@ -388,7 +430,7 @@ status's standard meaning next to what each of our codes means. Mapping happens 
 | 403 | customer calling an admin endpoint | `forbidden` |
 | 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found` |
 | 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `account_not_empty`, `client_not_closed` |
-| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `same_account_transfer`, `idempotency_key_reused`, request validation |
+| 422 | invalid input | `invalid_amount`, `currency_mismatch`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, request validation |
 
 ### Exceptions
 
@@ -400,10 +442,11 @@ BankingError
 ├── InvalidAmountError         # zero/negative, >2 decimals, above the maximum, negative opening balance
 ├── CurrencyMismatchError      # mixing currencies
 ├── InvalidClientNameError     # empty or too long name
+├── InvalidTransferTitleError  # empty or too long transfer title
 ├── InsufficientFundsError     # withdrawal/transfer larger than balance
 ├── ClientNotFoundError / AccountNotFoundError
 ├── AccountClosedError         # operation on a closed account
-├── SameAccountTransferError
+├── SameAccountTransferError   # transfer from an account to itself
 └── (closing-related errors)   # account not empty, client not closed, already closed
 ```
 

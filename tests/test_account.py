@@ -16,9 +16,17 @@ from banking.exceptions import (
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
+    InvalidTransferTitleError,
+    SameAccountTransferError,
 )
-from banking.money import Currency, Money
-from banking.transaction import SYSTEM_USER_ID, Transaction, TransactionType
+from banking.money import MAX_AMOUNT, Currency, Money
+from banking.transaction import (
+    MAX_TITLE_LENGTH,
+    SYSTEM_USER_ID,
+    Clock,
+    Transaction,
+    TransactionType,
+)
 from helpers import FIXED_TIME, fixed_clock, usd
 
 ZERO_USD = Money(Decimal("0"), Currency.USD)
@@ -412,3 +420,400 @@ def test_repr_shows_id_client_currency_balance_and_status(account: Account) -> N
 
 def test_str_shows_currency_id_balance_and_status(account: Account) -> None:
     assert str(account) == f"USD account {account.id}: 100.00 USD (OPEN)"
+
+
+# ---------- Transfer ----------
+
+# The sender is `account` (Ann Smith, conftest); the receiver is `other_account` (Ben Jones).
+# Both hold 100.00 USD.
+
+
+@pytest.fixture
+def other_client() -> Client:
+    return Client("Ben Jones")
+
+
+@pytest.fixture
+def other_account(other_client: Client) -> Account:
+    """An open USD account of ``other_client`` holding 100.00 USD (not stored)."""
+    account, _ = Account.open(
+        other_client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+    )
+    return account
+
+
+def test_transfer_to_moves_money_and_returns_both_entries(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    user_id = uuid4()
+
+    outgoing, incoming = account.transfer_to(
+        other_account,
+        usd("30.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=user_id,
+        clock=fixed_clock,
+    )
+
+    assert account.balance == usd("70.00")
+    assert other_account.balance == usd("130.00")
+    assert outgoing.type is TransactionType.TRANSFER_OUT
+    assert outgoing.amount == usd("30.00")
+    assert outgoing.balance_after == usd("70.00")
+    assert outgoing.account_id == account.id
+    assert outgoing.client_name == "Ann Smith"
+    assert outgoing.performed_by == user_id
+    assert incoming.type is TransactionType.TRANSFER_IN
+    assert incoming.amount == usd("30.00")
+    assert incoming.balance_after == usd("130.00")
+    assert incoming.account_id == other_account.id
+    assert incoming.client_id == other_client.id
+    assert incoming.client_name == "Ben Jones"
+    assert incoming.performed_by == user_id  # the user who made the transfer, on both entries
+
+
+def test_transfer_entries_share_transfer_id_timestamp_and_title(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    outgoing, incoming = account.transfer_to(
+        other_account,
+        usd("30.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        title="Rent",
+        clock=fixed_clock,
+    )
+
+    assert outgoing.transfer_id is not None
+    assert outgoing.transfer_id == incoming.transfer_id
+    assert outgoing.timestamp == incoming.timestamp == FIXED_TIME
+    assert outgoing.title == incoming.title == "Rent"
+
+
+def test_balance_equals_sum_of_transactions_after_transfers(
+    client: Client, other_client: Client
+) -> None:
+    sender, sender_opening = Account.open(
+        client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+    )
+    receiver, receiver_opening = Account.open(
+        other_client, Currency.USD, usd("100.00"), performed_by=SYSTEM_USER_ID, clock=fixed_clock
+    )
+    assert sender_opening is not None  # narrows the types for mypy
+    assert receiver_opening is not None
+    first_out, first_in = sender.transfer_to(
+        receiver,
+        usd("30.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+    second_out, second_in = receiver.transfer_to(
+        sender,
+        usd("50.00"),
+        client=other_client,
+        receiver_client=client,
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+    third_out, third_in = sender.transfer_to(
+        receiver,
+        usd("120.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+    fourth_out, fourth_in = receiver.transfer_to(
+        sender,
+        usd("0.01"),
+        client=other_client,
+        receiver_client=client,
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+    sender_entries = [sender_opening, first_out, second_in, third_out, fourth_in]
+    receiver_entries = [receiver_opening, first_in, second_out, third_in, fourth_out]
+
+    sender_total = sum((t.signed_amount for t in sender_entries), start=ZERO_USD)
+    receiver_total = sum((t.signed_amount for t in receiver_entries), start=ZERO_USD)
+
+    assert sender_total == sender.balance == usd("0.01")
+    assert receiver_total == receiver.balance == usd("199.99")
+    # Double entry: money only moves between the two accounts, so the total stays the same.
+    assert sender.balance + receiver.balance == usd("200.00")
+
+
+def test_transfer_to_same_account_raises_same_account_transfer(
+    account: Account, client: Client
+) -> None:
+    with pytest.raises(
+        SameAccountTransferError,
+        match=re.escape(f"Cannot transfer from account {account.id} to itself"),
+    ):
+        account.transfer_to(
+            account,
+            usd("10.00"),
+            client=client,
+            receiver_client=client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+    assert account.balance == usd("100.00")
+
+
+def test_transfer_to_non_account_raises_type_error(
+    account: Account, client: Client, other_client: Client
+) -> None:
+    # Callable[..., ...] lets the test pass a UUID (the likely mistake) without a type: ignore.
+    transfer: Callable[..., tuple[Transaction, Transaction]] = account.transfer_to
+
+    with pytest.raises(TypeError, match=re.escape("Transfers need an Account receiver, not UUID")):
+        transfer(
+            account.id,
+            usd("10.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+
+def test_transfer_to_account_in_other_currency_raises_currency_mismatch(
+    account: Account, client: Client, other_client: Client
+) -> None:
+    euro_account, _ = Account.open(
+        other_client,
+        Currency.EUR,
+        Money(Decimal("0.00"), Currency.EUR),
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+
+    with pytest.raises(
+        CurrencyMismatchError, match=re.escape("Currency mismatch: cannot combine EUR with USD")
+    ):
+        account.transfer_to(
+            euro_account,
+            usd("10.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+
+@pytest.mark.parametrize("side", ["sender", "receiver"])
+def test_transfer_with_closed_account_raises_account_closed(
+    account: Account, client: Client, other_account: Account, other_client: Client, side: str
+) -> None:
+    closed = {"sender": account, "receiver": other_account}[side]
+    closed.status = AccountStatus.CLOSED
+
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed.id} is closed")):
+        account.transfer_to(
+            other_account,
+            usd("10.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+    assert account.balance == usd("100.00")
+    assert other_account.balance == usd("100.00")
+
+
+def test_transfer_more_than_balance_raises_insufficient_funds(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    with pytest.raises(
+        InsufficientFundsError,
+        match=re.escape("Insufficient funds: requested 100.01 USD, balance is 100.00 USD"),
+    ):
+        account.transfer_to(
+            other_account,
+            usd("100.01"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+
+def naive_clock() -> datetime:
+    """A misconfigured clock: a datetime without tzinfo."""
+    return datetime(2026, 1, 15)
+
+
+@pytest.mark.parametrize(
+    ("money", "clock", "error", "message"),
+    [
+        (
+            usd("100.01"),
+            fixed_clock,
+            InsufficientFundsError,
+            "Insufficient funds: requested 100.01 USD, balance is 100.00 USD",
+        ),
+        # The naive clock fails only when the entries are built, after every check, so a
+        # transfer that assigned a balance too early shows it here.
+        (usd("10.00"), naive_clock, ValueError, "Transaction timestamp must be timezone-aware UTC"),
+    ],
+    ids=["insufficient-funds", "naive-clock"],
+)
+def test_rejected_transfer_leaves_both_balances_unchanged(
+    account: Account,
+    client: Client,
+    other_account: Account,
+    other_client: Client,
+    money: Money,
+    clock: Clock,
+    error: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        account.transfer_to(
+            other_account,
+            money,
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=clock,
+        )
+
+    assert account.balance == usd("100.00")
+    assert other_account.balance == usd("100.00")
+
+
+def test_transfer_to_full_account_raises_and_leaves_both_balances_unchanged(
+    account: Account, client: Client, other_client: Client
+) -> None:
+    full_account, _ = Account.open(
+        other_client,
+        Currency.USD,
+        Money(MAX_AMOUNT, Currency.USD),
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+
+    # The full message pins the computed sum: the error came from the receiver's new balance.
+    with pytest.raises(
+        InvalidAmountError,
+        match=re.escape(
+            "Invalid amount 1000000000000000.99: exceeds the maximum of 999999999999999.99"
+        ),
+    ):
+        account.transfer_to(
+            full_account,
+            usd("1.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            clock=fixed_clock,
+        )
+
+    assert account.balance == usd("100.00")
+    assert full_account.balance == Money(MAX_AMOUNT, Currency.USD)
+
+
+def test_transfer_without_title_records_none(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    outgoing, incoming = account.transfer_to(
+        other_account,
+        usd("10.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        clock=fixed_clock,
+    )
+
+    assert outgoing.title is None
+    assert incoming.title is None
+
+
+def test_transfer_strips_title(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    outgoing, incoming = account.transfer_to(
+        other_account,
+        usd("10.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        title="  Rent  ",
+        clock=fixed_clock,
+    )
+
+    assert outgoing.title == incoming.title == "Rent"
+
+
+def test_transfer_accepts_title_of_maximum_length(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    title = "x" * MAX_TITLE_LENGTH
+
+    outgoing, incoming = account.transfer_to(
+        other_account,
+        usd("10.00"),
+        client=client,
+        receiver_client=other_client,
+        performed_by=SYSTEM_USER_ID,
+        title=title,
+        clock=fixed_clock,
+    )
+
+    assert outgoing.title == incoming.title == title
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [
+        ("", "Invalid transfer title: must not be empty; pass None for no title"),
+        ("   ", "Invalid transfer title: must not be empty; pass None for no title"),
+        ("x" * (MAX_TITLE_LENGTH + 1), "Invalid transfer title: must be at most 140 characters"),
+    ],
+    ids=["empty", "whitespace", "too-long"],
+)
+def test_transfer_with_invalid_title_raises_invalid_transfer_title(
+    account: Account,
+    client: Client,
+    other_account: Account,
+    other_client: Client,
+    title: str,
+    message: str,
+) -> None:
+    with pytest.raises(InvalidTransferTitleError, match=re.escape(message)):
+        account.transfer_to(
+            other_account,
+            usd("10.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            title=title,
+            clock=fixed_clock,
+        )
+
+    assert account.balance == usd("100.00")
+    assert other_account.balance == usd("100.00")
+
+
+def test_transfer_with_non_str_title_raises_type_error(
+    account: Account, client: Client, other_account: Account, other_client: Client
+) -> None:
+    transfer: Callable[..., tuple[Transaction, Transaction]] = account.transfer_to
+
+    with pytest.raises(TypeError, match=re.escape("Transfer title must be a str or None, not int")):
+        transfer(
+            other_account,
+            usd("10.00"),
+            client=client,
+            receiver_client=other_client,
+            performed_by=SYSTEM_USER_ID,
+            title=42,
+            clock=fixed_clock,
+        )

@@ -14,6 +14,8 @@ from banking.exceptions import (
     InsufficientFundsError,
     InvalidAmountError,
     InvalidClientNameError,
+    InvalidTransferTitleError,
+    SameAccountTransferError,
 )
 from banking.money import Currency, Money
 
@@ -28,6 +30,8 @@ from banking.money import Currency, Money
         AccountClosedError,
         ClientNotFoundError,
         AccountNotFoundError,
+        SameAccountTransferError,
+        InvalidTransferTitleError,
     ],
     ids=[
         "invalid_amount",
@@ -37,6 +41,8 @@ from banking.money import Currency, Money
         "account_closed",
         "client_not_found",
         "account_not_found",
+        "same_account_transfer",
+        "invalid_transfer_title",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -102,3 +108,19 @@ def test_account_not_found_error_message_names_account_id() -> None:
 
     assert str(error) == f"Account {account_id} not found"
     assert error.account_id == account_id
+
+
+def test_same_account_transfer_error_message_names_account_id() -> None:
+    account_id = uuid4()
+
+    error = SameAccountTransferError(account_id)
+
+    assert str(error) == f"Cannot transfer from account {account_id} to itself"
+    assert error.account_id == account_id
+
+
+def test_invalid_transfer_title_error_message_names_reason() -> None:
+    error = InvalidTransferTitleError("must not be empty")
+
+    assert str(error) == "Invalid transfer title: must not be empty"
+    assert error.reason == "must not be empty"
