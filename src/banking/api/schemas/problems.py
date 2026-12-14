@@ -40,6 +40,9 @@ class ErrorCode(StrEnum):
     # Closing accounts and clients (CR 14).
     ACCOUNT_NOT_EMPTY = "account_not_empty"
     CLIENT_CLOSED = "client_closed"
+    # Hard close (CR 15).
+    CLIENT_NOT_CLOSED = "client_not_closed"
+    CLIENT_ANONYMISED = "client_anonymised"
 
 
 class FieldError(BaseModel):

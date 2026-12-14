@@ -1,6 +1,7 @@
 """Tests for banking.bank: the async Bank service for clients, accounts and their money."""
 
 import asyncio
+import dataclasses
 import itertools
 import re
 from collections import Counter
@@ -16,13 +17,15 @@ import pytest
 from banking.account import Account, AccountStatus
 from banking.audit import AUDIT_LOG_MAX_LIMIT, AuditAction, AuditEntry, AuditLogPage
 from banking.bank import Bank
-from banking.client import Client, ClientStatus
+from banking.client import ANONYMISED_CLIENT_NAME, Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
     AccountNotEmptyError,
     AccountNotFoundError,
     BankingError,
+    ClientAnonymisedError,
     ClientClosedError,
+    ClientNotClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -84,7 +87,7 @@ class SimulatedCrashError(Exception):
 
 
 class CrashingLedger:
-    """A TransactionRepository whose append() always fails."""
+    """A TransactionRepository whose writes (append, redact_client_name) always fail."""
 
     async def append(self, transaction: Transaction) -> None:
         raise SimulatedCrashError
@@ -96,6 +99,9 @@ class CrashingLedger:
         self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
     ) -> list[Transaction]:
         return []
+
+    async def redact_client_name(self, client_id: UUID, *, placeholder: str) -> None:
+        raise SimulatedCrashError
 
 
 class CrashingLedgerUnitOfWork(InMemoryUnitOfWork):
@@ -238,6 +244,9 @@ class CrashingUsers:
     async def get_by_client(self, client_id: UUID) -> User | None:
         raise SimulatedCrashError
 
+    async def delete(self, user_id: UUID) -> None:
+        raise SimulatedCrashError
+
 
 class CrashingUsersUnitOfWork(InMemoryUnitOfWork):
     """An InMemoryUnitOfWork whose user repository fails."""
@@ -312,7 +321,7 @@ class CountingAccounts:
 
 
 class CountingLedger:
-    """A TransactionRepository that counts append() with a WriteCounter."""
+    """A TransactionRepository that counts append() and redact_client_name() with a WriteCounter."""
 
     def __init__(self, inner: TransactionRepository, writes: WriteCounter) -> None:
         self._inner: Final = inner
@@ -329,6 +338,10 @@ class CountingLedger:
         self, account_id: UUID, *, start: datetime | None = None, end: datetime | None = None
     ) -> list[Transaction]:
         return await self._inner.list_by_account(account_id, start=start, end=end)
+
+    async def redact_client_name(self, client_id: UUID, *, placeholder: str) -> None:
+        self._writes.tick()  # one call, one write: a database does it in one UPDATE
+        await self._inner.redact_client_name(client_id, placeholder=placeholder)
 
 
 class CountingClients:
@@ -354,7 +367,7 @@ class CountingClients:
 
 
 class CountingUsers:
-    """A UserRepository that counts add() and update() with a WriteCounter (CR 14)."""
+    """A UserRepository that counts add(), update() and delete() with a WriteCounter."""
 
     def __init__(self, inner: UserRepository, writes: WriteCounter) -> None:
         self._inner: Final = inner
@@ -376,6 +389,10 @@ class CountingUsers:
 
     async def get_by_client(self, client_id: UUID) -> User | None:
         return await self._inner.get_by_client(client_id)
+
+    async def delete(self, user_id: UUID) -> None:
+        self._writes.tick()
+        await self._inner.delete(user_id)
 
 
 class CountingAuditLog:
@@ -3117,6 +3134,10 @@ type _AdminAction = Callable[[Bank, Client], Awaitable[object]]
             ),
             InvalidAmountError,
         ),
+        (
+            lambda bank, client: bank.anonymise_client(client.id, performed_by=TEST_USER_ID),
+            ClientNotClosedError,
+        ),
     ],
     ids=[
         "create-invalid-name",
@@ -3125,6 +3146,7 @@ type _AdminAction = Callable[[Bank, Client], Awaitable[object]]
         "rename-unknown-client",
         "open-unknown-client",
         "open-negative-balance",
+        "anonymise-active-client",
     ],
 )
 async def test_rejected_admin_action_logs_nothing(
@@ -3160,18 +3182,21 @@ async def test_concurrent_admin_actions_lose_no_audit_entry(
 
 @pytest.mark.parametrize("personal", ["Ann Smith", "Ann Jones", "ann.smith"])
 async def test_audit_log_holds_no_personal_data(bank: Bank, personal: str) -> None:
-    # The log is append-only, so a hard close (CR 15) could not erase a name from it. The
+    # The log is strictly append-only, so a hard close (CR 15) can't erase a name from it. The
     # page's generated repr includes every entry's repr, and so every details value.
     client = await add_client(bank, "Ann Smith", username="ann.smith")
     await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
     # CR 14: closing pays out money and disables the login; neither name nor username is logged.
     await bank.open_account(client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID)
     await bank.close_client(client.id, performed_by=TEST_USER_ID)
+    # CR 15: anonymising logs the deleted login's ID, never its username.
+    await bank.anonymise_client(client.id, performed_by=TEST_USER_ID)
 
     page = await bank.audit_log()
 
-    # CLIENT_CREATED, CLIENT_RENAMED, ACCOUNT_OPENED, ACCOUNT_CLOSED and CLIENT_CLOSED
-    assert page.total == 5
+    # CLIENT_CREATED, CLIENT_RENAMED, ACCOUNT_OPENED, ACCOUNT_CLOSED, CLIENT_CLOSED and
+    # CLIENT_ANONYMISED
+    assert page.total == 6
     assert personal not in repr(page)
 
 
@@ -3590,8 +3615,9 @@ type _ClientLockingCall = Callable[[Bank, UUID], Awaitable[object]]
         lambda bank, client_id: bank.open_account(
             client_id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
         ),
+        lambda bank, client_id: bank.anonymise_client(client_id, performed_by=TEST_USER_ID),
     ],
-    ids=["close-client", "rename-client", "open-account"],
+    ids=["close-client", "rename-client", "open-account", "anonymise-client"],
 )
 async def test_client_locking_method_with_unknown_client_leaves_no_client_lock_behind(
     bank: Bank, call: _ClientLockingCall
@@ -3941,3 +3967,369 @@ async def test_concurrent_close_client_and_open_account_leave_no_open_account(
     assert [type(result) for result in results] == [Client, ClientClosedError]
     accounts = await bank.list_accounts(client_id)
     assert [a.status for a in accounts] == [AccountStatus.CLOSED]
+
+
+# Hard close (CR 15): anonymise_client erases a closed client's name and deletes its login; the
+# ledger keeps every entry, with its name snapshots redacted.
+
+
+@pytest.fixture
+async def closed_account(bank: Bank, opened_account: Account) -> Account:
+    """Ann Smith's USD account after closing Ann: CLOSED at 0.00, opening deposit and payout."""
+    await close_client_of(bank, opened_account)
+    return opened_account
+
+
+@pytest.fixture
+async def closed_ann(
+    bank: Bank,
+    ann_accounts: tuple[Account, Account],
+    opened_other_account: Account,
+    admin: User,
+) -> tuple[Account, Account]:
+    """Ann's USD and EUR accounts, closed after a 30.00 USD "Rent" transfer to Ben Jones.
+
+    Both are CLOSED at 0.00, with payouts in the ledger.
+    """
+    dollars, euros = ann_accounts
+    await bank.transfer(
+        dollars.id, opened_other_account.id, usd("30.00"), actor=admin, title="Rent"
+    )
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+    return dollars, euros
+
+
+async def test_anonymise_client_replaces_the_name_and_marks_it_anonymised(
+    bank: Bank, closed_account: Account
+) -> None:
+    client_id = closed_account.client_id
+
+    anonymised = await bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+
+    expected = (client_id, "Anonymised client", ClientStatus.ANONYMISED)
+    assert (anonymised.id, anonymised.name, anonymised.status) == expected
+    loaded = await bank.get_client(client_id)
+    assert (loaded.id, loaded.name, loaded.status) == expected
+    assert [(c.name, c.status) for c in await bank.list_clients()] == [expected[1:]]
+    [entry] = (await bank.balances_report()).clients
+    assert (entry.client.name, entry.client.status) == expected[1:]
+
+
+async def test_anonymise_client_deletes_the_login(bank: Bank, closed_account: Account) -> None:
+    login = await bank.get_user_by_username("ann.smith")
+
+    await bank.anonymise_client(closed_account.client_id, performed_by=TEST_USER_ID)
+
+    # Deleted, not just disabled: neither the ID nor the username finds it.
+    with pytest.raises(UserNotFoundError):
+        await bank.get_user(login.id)
+    with pytest.raises(UserNotFoundError):
+        await bank.get_user_by_username("ann.smith")
+
+
+async def test_anonymised_clients_username_can_be_registered_again(
+    bank: Bank, closed_account: Account
+) -> None:
+    await bank.anonymise_client(closed_account.client_id, performed_by=TEST_USER_ID)
+
+    successor = await add_client(bank, "Ann Smith", username="ann.smith")
+
+    login = await bank.get_user_by_username("ann.smith")
+    assert login.client_id == successor.id != closed_account.client_id
+
+
+async def test_anonymise_active_client_raises_client_not_closed_and_changes_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account
+) -> None:
+    client_id = opened_account.client_id
+
+    with pytest.raises(
+        ClientNotClosedError,
+        match=re.escape(f"Client {client_id} is not closed; close it before anonymising"),
+    ):
+        await bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+
+    loaded = await bank.get_client(client_id)
+    assert (loaded.name, loaded.status) == ("Ann Smith", ClientStatus.ACTIVE)
+    assert (await bank.get_user_by_username("ann.smith")).is_active is True
+    assert [t.client_name for t in await ledger_of(new_uow, opened_account.id)] == ["Ann Smith"]
+
+
+async def test_anonymise_unknown_client_raises_client_not_found(bank: Bank) -> None:
+    with pytest.raises(ClientNotFoundError, match=re.escape(f"Client {UNKNOWN_ID} not found")):
+        await bank.anonymise_client(UNKNOWN_ID, performed_by=TEST_USER_ID)
+
+
+@pytest.mark.parametrize("name", ["client_id", "performed_by"])
+async def test_anonymise_client_with_string_id_raises_type_error(
+    bank: Bank, closed_account: Account, name: str
+) -> None:
+    valid = {"client_id": closed_account.client_id, "performed_by": TEST_USER_ID}
+    arguments = valid | {name: str(valid[name])}
+    anonymise_client: Callable[..., Awaitable[Client]] = bank.anonymise_client
+
+    with pytest.raises(TypeError, match=re.escape(f"{name} must be a UUID, not str")):
+        await anonymise_client(**arguments)
+
+
+async def test_anonymise_client_twice_raises_client_anonymised_and_logs_nothing_more(
+    bank: Bank, closed_account: Account
+) -> None:
+    client_id = closed_account.client_id
+    await bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+    before = await bank.audit_log()
+
+    # Not the RuntimeError of a missing login: the status is checked before the login lookup.
+    with pytest.raises(
+        ClientAnonymisedError, match=re.escape(f"Client {client_id} is already anonymised")
+    ):
+        await bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+
+    assert await bank.audit_log() == before
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda bank, client_id: bank.rename_client(
+            client_id, "Ann Jones", performed_by=TEST_USER_ID
+        ),
+        lambda bank, client_id: bank.close_client(client_id, performed_by=TEST_USER_ID),
+        lambda bank, client_id: bank.open_account(
+            client_id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+        ),
+    ],
+    ids=["rename-client", "close-client", "open-account"],
+)
+async def test_anonymised_client_cannot_be_renamed_closed_or_get_an_account(
+    bank: Bank, closed_account: Account, call: _ClientLockingCall
+) -> None:
+    client_id = closed_account.client_id
+    await bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {client_id} is closed")):
+        await call(bank, client_id)
+
+    assert (await bank.get_client(client_id)).name == "Anonymised client"
+
+
+# The ledger is kept (AC3): every entry, under the same IDs, with only client_name redacted.
+
+
+async def test_anonymise_client_keeps_every_ledger_entry(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    closed_ann: tuple[Account, Account],
+    opened_other_account: Account,
+) -> None:
+    dollars, euros = closed_ann
+    accounts = (dollars.id, euros.id, opened_other_account.id)
+    before = [await ledger_of(new_uow, account_id) for account_id in accounts]
+
+    await bank.anonymise_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    dollars_before, euros_before, bens_before = before
+    dollars_after, euros_after, bens_after = [
+        await ledger_of(new_uow, account_id) for account_id in accounts
+    ]
+    # Same entries in the same order, each equal to its old self but for client_name (IDs,
+    # amounts, balances, timestamps, performed_by, transfer_id and the "Rent" title included).
+    assert dollars_after == [
+        dataclasses.replace(t, client_name=ANONYMISED_CLIENT_NAME) for t in dollars_before
+    ]
+    assert euros_after == [
+        dataclasses.replace(t, client_name=ANONYMISED_CLIENT_NAME) for t in euros_before
+    ]
+    # Ben's TRANSFER_IN holds Ben's name, not Ann's: untouched, title kept.
+    assert bens_after == bens_before
+    assert bens_after[-1].title == "Rent"
+    assert [t.type for t in dollars_after] == [
+        TransactionType.DEPOSIT,
+        TransactionType.TRANSFER_OUT,
+        TransactionType.CLOSING_PAYOUT,
+    ]
+
+
+async def test_anonymise_client_keeps_the_ledger_invariant(
+    bank: Bank, new_uow: UnitOfWorkFactory, closed_ann: tuple[Account, Account], admin: User
+) -> None:
+    dollars, euros = closed_ann
+
+    await bank.anonymise_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    assert await ledger_total(new_uow, dollars) == usd("0.00")
+    assert await ledger_total(new_uow, euros) == eur("0.00")
+    assert (await bank.get_account(dollars.id, actor=admin)).balance == usd("0.00")
+    assert (await bank.get_account(euros.id, actor=admin)).balance == eur("0.00")
+
+
+async def test_statement_of_anonymised_clients_account_shows_the_placeholder(
+    bank: Bank, closed_account: Account, admin: User
+) -> None:
+    await bank.anonymise_client(closed_account.client_id, performed_by=TEST_USER_ID)
+
+    text = str(await bank.statement(closed_account.id, actor=admin))
+
+    assert "(Anonymised client)" in text
+    assert "Ann Smith" not in text
+
+
+async def test_keyed_retry_after_anonymise_replays_the_redacted_entry(
+    bank: Bank, opened_account: Account, admin: User
+) -> None:
+    original = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+    await bank.anonymise_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    replay = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    # The same ledger entry, read back from the ledger: so it shows the placeholder now.
+    assert replay == dataclasses.replace(original, client_name=ANONYMISED_CLIENT_NAME)
+
+
+# Atomicity and concurrency of the hard close.
+
+
+@pytest.mark.parametrize("fail_at", range(1, 5), ids=["login", "ledger", "client", "audit"])
+async def test_anonymise_client_stores_nothing_when_any_write_fails(
+    bank: Bank,
+    storage: InMemoryStorage,
+    new_uow: UnitOfWorkFactory,
+    closed_account: Account,
+    fail_at: int,
+) -> None:
+    client_id = closed_account.client_id
+    audit_before = (await bank.audit_log()).total
+    writes = WriteCounter(fail_at)
+    crashing_bank = Bank(
+        new_uow=lambda: CountingUnitOfWork(storage, writes=writes), clock=fixed_clock
+    )
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.anonymise_client(client_id, performed_by=TEST_USER_ID)
+
+    # Four writes, one unit of work: whichever fails, nothing is stored.
+    loaded = await bank.get_client(client_id)
+    assert (loaded.name, loaded.status) == ("Ann Smith", ClientStatus.CLOSED)
+    assert (await bank.get_user_by_username("ann.smith")).client_id == client_id
+    ledger = await ledger_of(new_uow, closed_account.id)
+    assert [t.client_name for t in ledger] == ["Ann Smith", "Ann Smith"]  # opening and payout
+    assert (await bank.audit_log()).total == audit_before
+
+
+async def test_anonymise_client_without_a_login_raises_runtime_error_and_stores_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory
+) -> None:
+    # A broken invariant made by hand: create_client always stores a login with its client.
+    client = Client("Ann Smith")
+    client.close()
+    async with new_uow() as uow:
+        await uow.clients.add(client)
+
+    with pytest.raises(RuntimeError, match=re.escape(f"Client {client.id} has no login")):
+        await bank.anonymise_client(client.id, performed_by=TEST_USER_ID)
+
+    loaded = await bank.get_client(client.id)
+    assert (loaded.name, loaded.status) == ("Ann Smith", ClientStatus.CLOSED)
+    assert (await bank.audit_log()).total == 0
+
+
+async def test_concurrent_anonymise_twice_anonymises_once(
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, closed_account: Account
+) -> None:
+    client_id = closed_account.client_id
+
+    # The second call waits for the client's lock and then finds the client anonymised.
+    # Without the lock both read CLOSED, both delete the still-committed login, and both log.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.anonymise_client(client_id, performed_by=TEST_USER_ID),
+            racing_bank.anonymise_client(client_id, performed_by=TEST_USER_ID),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Client, ClientAnonymisedError]
+    actions = Counter(entry.action for entry in await audit_entries(new_uow))
+    assert actions[AuditAction.CLIENT_ANONYMISED] == 1
+
+
+async def test_anonymise_client_racing_money_operations_on_its_closed_accounts(
+    bank: Bank,
+    racing_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    closed_account: Account,
+    opened_other_account: Account,
+    admin: User,
+) -> None:
+    # Lock invariant 2: no entry is ever appended for a closed account, so the client's ledger
+    # entries are final once it is closed, and the client's lock alone is enough. A change
+    # that let money reach a closed account would leave an entry with the old name here.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.anonymise_client(closed_account.client_id, performed_by=TEST_USER_ID),
+            racing_bank.deposit(closed_account.id, usd("10.00"), actor=admin),
+            racing_bank.transfer(
+                opened_other_account.id, closed_account.id, usd("10.00"), actor=admin
+            ),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Client, AccountClosedError, AccountClosedError]
+    ledger = await ledger_of(new_uow, closed_account.id)
+    assert {t.client_name for t in ledger} == {"Anonymised client"}
+
+
+# Privacy and audit (AC2, AC4).
+
+
+@pytest.mark.parametrize("personal", ["Ann Smith", "Ann Jones", "ann.smith"])
+async def test_anonymise_client_leaves_no_personal_data_in_storage(
+    bank: Bank, storage: InMemoryStorage, opened_other_account: Account, personal: str
+) -> None:
+    # Every place a name could be copied to: an entry before and after a rename, a keyed
+    # deposit (an idempotency record), a titled transfer, the payout, the audit log.
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    account = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+    customer = await bank.get_user_by_username("ann.smith")
+    await bank.deposit(account.id, usd("10.00"), actor=customer, idempotency_key=KEY)
+    await bank.transfer(
+        account.id, opened_other_account.id, usd("5.00"), actor=customer, title="Rent"
+    )
+    await bank.close_client(client.id, performed_by=TEST_USER_ID)
+
+    await bank.anonymise_client(client.id, performed_by=TEST_USER_ID)
+
+    # White-box on purpose: the property "the name is nowhere", over every value of every
+    # committed store, so a future field or store that copies the name fails this test.
+    stores = (
+        storage.clients,
+        storage.accounts,
+        storage.transactions,
+        storage.users,
+        storage.idempotency,
+        storage.audit_log,
+    )
+    stored_text = " ".join(
+        [
+            *(repr(value) for store in stores for value in store.values()),
+            *(str(entry) for entry in storage.audit_log.values()),
+        ]
+    )
+    assert personal not in stored_text
+
+
+async def test_anonymise_client_logs_client_anonymised_with_the_deleted_login(
+    bank: Bank, new_uow: UnitOfWorkFactory, closed_account: Account
+) -> None:
+    login = await bank.get_user_by_username("ann.smith")
+
+    await bank.anonymise_client(closed_account.client_id, performed_by=TEST_USER_ID)
+
+    newest, *_ = await audit_entries(new_uow)
+    assert newest.action is AuditAction.CLIENT_ANONYMISED
+    assert newest.target_id == closed_account.client_id
+    assert newest.performed_by == TEST_USER_ID
+    assert newest.details == {"user_id": str(login.id)}  # the deleted login's ID, no username

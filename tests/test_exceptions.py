@@ -11,7 +11,9 @@ from banking.exceptions import (
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientAnonymisedError,
     ClientClosedError,
+    ClientNotClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -52,6 +54,8 @@ from banking.money import Currency, Money
         TransactionNotFoundError,
         AccountNotEmptyError,
         ClientClosedError,
+        ClientNotClosedError,
+        ClientAnonymisedError,
     ],
     ids=[
         "invalid_amount",
@@ -73,6 +77,8 @@ from banking.money import Currency, Money
         "transaction_not_found",
         "account_not_empty",
         "client_closed",
+        "client_not_closed",
+        "client_anonymised",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -250,4 +256,25 @@ def test_client_closed_error_message_names_client_id() -> None:
     error = ClientClosedError(client_id)
 
     assert str(error) == f"Client {client_id} is closed"
+    assert error.client_id == client_id
+
+
+# CR 15: hard close. The messages hold the ID only, never the name being erased.
+
+
+def test_client_not_closed_error_message_asks_to_close_first() -> None:
+    client_id = uuid4()
+
+    error = ClientNotClosedError(client_id)
+
+    assert str(error) == f"Client {client_id} is not closed; close it before anonymising"
+    assert error.client_id == client_id
+
+
+def test_client_anonymised_error_message_names_client_id() -> None:
+    client_id = uuid4()
+
+    error = ClientAnonymisedError(client_id)
+
+    assert str(error) == f"Client {client_id} is already anonymised"
     assert error.client_id == client_id

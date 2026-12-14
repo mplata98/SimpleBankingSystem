@@ -207,11 +207,29 @@ every balance out and then closes the accounts.
 ### `client_closed`
 
 The client is closed, and closed clients are frozen: they can't be closed again, renamed, or get
-a new account. A closed client and its accounts stay readable.
+a new account. A closed client and its accounts stay readable. An anonymised client is closed
+too, so it gets the same answer.
 
-- **Returned by:** `POST /api/v1/clients/{client_id}/close` (already closed),
+- **Returned by:** `POST /api/v1/clients/{client_id}/close` (already closed or anonymised),
   `PATCH /api/v1/clients/{client_id}`, `POST /api/v1/clients/{client_id}/accounts`.
 - **Example `detail`:** `Client 3f2b8c4e-0d7a-4c1e-9b5a-2e6f1a7d9c30 is closed`
+
+### `client_not_closed`
+
+The client is still active, and only a closed client can be anonymised: a hard close comes after
+a soft close. Close the client first (`POST /api/v1/clients/{client_id}/close`), then anonymise
+it. Nothing was changed.
+
+- **Returned by:** `POST /api/v1/clients/{client_id}/anonymise`.
+- **Example `detail`:** `Client 3f2b8c4e-0d7a-4c1e-9b5a-2e6f1a7d9c30 is not closed; close it before anonymising`
+
+### `client_anonymised`
+
+The client is already anonymised. Anonymising is irreversible and happens once: its name is
+already the placeholder and its login is already deleted. Nothing was changed.
+
+- **Returned by:** `POST /api/v1/clients/{client_id}/anonymise` (a second time).
+- **Example `detail`:** `Client 3f2b8c4e-0d7a-4c1e-9b5a-2e6f1a7d9c30 is already anonymised`
 
 ### `username_taken`
 
@@ -219,7 +237,8 @@ Another user already has this username. Usernames are compared without regard to
 `Ann.Smith` and `ann.smith` are the same. The username is not repeated in the message.
 
 - **Returned by:** `POST /api/v1/clients` (nothing is stored: neither the client nor its login).
-  A closed client's username stays taken: its login is disabled, not deleted.
+  A closed client's username stays taken: its login is disabled, not deleted. Once the client is
+  anonymised, its login is deleted and the username is free again.
 - **Example `detail`:** `Username is already taken`
 
 ### `idempotency_key_in_use`

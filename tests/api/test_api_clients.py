@@ -493,3 +493,98 @@ async def test_close_client_records_the_logged_in_admin(
     assert client_closed.performed_by == admin.id
     assert account_closed.action is AuditAction.ACCOUNT_CLOSED
     assert account_closed.performed_by == admin.id
+
+
+# Anonymising a client (CR 15): a hard close after the soft close; the ledger is kept.
+
+
+async def test_anonymise_client_returns_200_with_the_anonymised_client(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    response = await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": str(opened_account.client_id),
+        "name": "Anonymised client",
+        "status": "ANONYMISED",
+    }
+
+
+async def test_anonymise_active_client_returns_409_client_not_closed(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    assert_problem(response, status=409, code="client_not_closed")
+    client = (await api.get(f"/api/v1/clients/{opened_account.client_id}")).json()
+    assert (client["name"], client["status"]) == ("Ann Smith", "ACTIVE")
+
+
+async def test_anonymise_client_twice_returns_409_client_anonymised(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    response = await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    assert_problem(response, status=409, code="client_anonymised")
+    assert response.json()["detail"] == (f"Client {opened_account.client_id} is already anonymised")
+
+
+async def test_anonymise_unknown_client_returns_404_client_not_found(
+    api: httpx.AsyncClient,
+) -> None:
+    response = await api.post(f"/api/v1/clients/{UNKNOWN_ID}/anonymise")
+
+    assert_problem(response, status=404, code="client_not_found")
+
+
+async def test_anonymise_client_with_invalid_id_returns_422(api: httpx.AsyncClient) -> None:
+    response = await api.post("/api/v1/clients/not-a-uuid/anonymise")
+
+    assert_problem(response, status=422, code="validation_error")
+    assert response.json()["errors"][0]["loc"] == ["path", "client_id"]
+
+
+async def test_anonymised_clients_statement_keeps_every_transaction(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    statement_url = f"/api/v1/accounts/{opened_account.id}/statement"
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+    before = (await api.get(statement_url)).json()
+
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    # Every entry, with the same IDs, amounts and balances (client_name is never in the JSON).
+    after = (await api.get(statement_url)).json()
+    assert after == before
+    assert [t["type"] for t in after["transactions"]] == ["DEPOSIT", "CLOSING_PAYOUT"]
+
+
+async def test_anonymised_clients_username_can_be_registered_again_over_http(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    response = await api.post("/api/v1/clients", json=client_body())  # ann.smith again
+
+    assert response.status_code == 201
+    assert response.json()["id"] != str(opened_account.client_id)
+
+
+async def test_anonymise_client_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+
+    anonymised, *_ = (await bank.audit_log()).entries
+    assert anonymised.action is AuditAction.CLIENT_ANONYMISED
+    assert anonymised.target_id == opened_account.client_id
+    assert anonymised.performed_by == admin.id

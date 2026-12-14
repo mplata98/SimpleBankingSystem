@@ -1,5 +1,6 @@
 """InMemoryTransactionRepository: the append-only ledger, seen through one unit of work."""
 
+import dataclasses
 from collections import ChainMap
 from datetime import datetime
 from typing import Final, override
@@ -12,8 +13,9 @@ from banking.transaction import Transaction
 class InMemoryTransactionRepository:
     """TransactionRepository over committed data plus this unit of work's staged changes.
 
-    Append-only: there is deliberately no update or delete. Transactions are frozen, so they are
-    stored and returned as they are, without copies.
+    Append-only, with one exception (redact_client_name, for a hard close): there is
+    deliberately no general update or delete. Transactions are frozen, so they are stored and
+    returned as they are, without copies.
     """
 
     def __init__(
@@ -79,6 +81,27 @@ class InMemoryTransactionRepository:
         # sorted() is stable: equal timestamps keep their append order. A new list, so callers
         # cannot change the ledger through it.
         return sorted(matching, key=lambda transaction: transaction.timestamp)
+
+    async def redact_client_name(self, client_id: UUID, *, placeholder: str) -> None:
+        """Stage the client's entries with client_name replaced by placeholder.
+
+        Only client_name changes; no entry is added or removed. Entries that already show the
+        placeholder are left alone. Only a hard close calls it.
+
+        Raises:
+            TypeError: If client_id is not a UUID or placeholder is not a str.
+        """
+        if not isinstance(client_id, UUID):
+            raise TypeError(f"client_id must be a UUID, not {type(client_id).__name__}")
+        if not isinstance(placeholder, str):
+            raise TypeError(f"placeholder must be a str, not {type(placeholder).__name__}")
+        # list(): a snapshot of the entries, because the loop writes into the view it reads.
+        for entry in list(self._view.values()):
+            if entry.client_id == client_id and entry.client_name != placeholder:
+                # replace() builds a new frozen Transaction from every field of the old one
+                # (the ID included) except the one named. Written to the staged layer, it
+                # shadows the committed entry; apply() replaces that entry on commit.
+                self._view[entry.id] = dataclasses.replace(entry, client_name=placeholder)
 
     @override
     def __repr__(self) -> str:

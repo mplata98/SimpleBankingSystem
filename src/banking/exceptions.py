@@ -122,6 +122,25 @@ class ClientClosedError(BankingError):
         self.client_id = client_id
 
 
+# Hard close (CR 15). The messages hold the ID only: the name is what is being erased.
+
+
+class ClientNotClosedError(BankingError):
+    """Only a closed client can be anonymised; this one is still active (409)."""
+
+    def __init__(self, client_id: UUID) -> None:
+        super().__init__(f"Client {client_id} is not closed; close it before anonymising")
+        self.client_id = client_id
+
+
+class ClientAnonymisedError(BankingError):
+    """The client is already anonymised; anonymising is irreversible and done once (409)."""
+
+    def __init__(self, client_id: UUID) -> None:
+        super().__init__(f"Client {client_id} is already anonymised")
+        self.client_id = client_id
+
+
 # Users and logins (CR 11). No message holds a username: usernames are personal data too.
 
 

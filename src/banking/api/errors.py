@@ -23,7 +23,9 @@ from banking.exceptions import (
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientAnonymisedError,
     ClientClosedError,
+    ClientNotClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -91,6 +93,8 @@ PROBLEM_TYPES: Final[Mapping[ErrorCode, ProblemType]] = {
     ErrorCode.TRANSACTION_NOT_FOUND: ProblemType(HTTPStatus.NOT_FOUND, "Transaction not found"),
     ErrorCode.ACCOUNT_NOT_EMPTY: ProblemType(HTTPStatus.CONFLICT, "Account not empty"),
     ErrorCode.CLIENT_CLOSED: ProblemType(HTTPStatus.CONFLICT, "Client closed"),
+    ErrorCode.CLIENT_NOT_CLOSED: ProblemType(HTTPStatus.CONFLICT, "Client not closed"),
+    ErrorCode.CLIENT_ANONYMISED: ProblemType(HTTPStatus.CONFLICT, "Client anonymised"),
 }
 """Codes whose status and title we choose.
 
@@ -135,6 +139,8 @@ DOMAIN_ERROR_CODES: Final[Mapping[type[BankingError], ErrorCode]] = {
     TransactionNotFoundError: ErrorCode.TRANSACTION_NOT_FOUND,
     AccountNotEmptyError: ErrorCode.ACCOUNT_NOT_EMPTY,
     ClientClosedError: ErrorCode.CLIENT_CLOSED,
+    ClientNotClosedError: ErrorCode.CLIENT_NOT_CLOSED,
+    ClientAnonymisedError: ErrorCode.CLIENT_ANONYMISED,
 }
 """The code of each domain exception (exact class; a test checks that every subclass is here)."""
 

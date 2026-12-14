@@ -21,7 +21,9 @@ from banking.exceptions import (
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientAnonymisedError,
     ClientClosedError,
+    ClientNotClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -69,6 +71,8 @@ API_ERRORS_PAGE: Final = Path(__file__).parents[2] / "docs" / "project" / "api-e
         (TransactionNotFoundError(SOME_ID), 404, "transaction_not_found"),
         (AccountNotEmptyError(SOME_ID, usd("1.00")), 409, "account_not_empty"),
         (ClientClosedError(SOME_ID), 409, "client_closed"),
+        (ClientNotClosedError(SOME_ID), 409, "client_not_closed"),
+        (ClientAnonymisedError(SOME_ID), 409, "client_anonymised"),
     ],
 )
 async def test_domain_error_maps_to_problem_response(

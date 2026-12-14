@@ -292,6 +292,104 @@ async def test_storage_repr_counts_users(
     )
 
 
+# Ledger redaction (CR 15): staged and committed like every other write.
+
+
+async def test_redaction_is_committed_on_exit(
+    new_uow: UnitOfWorkFactory, account: Account, client: Client
+) -> None:
+    opening = account.deposit(
+        usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
+    )
+    async with new_uow() as uow:
+        await uow.transactions.append(opening)
+
+    async with new_uow() as uow:
+        await uow.transactions.redact_client_name(client.id, placeholder="Anonymised client")
+
+    async with new_uow() as uow:
+        loaded = await uow.transactions.get(opening.id)
+    assert loaded.client_name == "Anonymised client"
+
+
+async def test_redaction_is_discarded_when_the_block_fails(
+    new_uow: UnitOfWorkFactory, account: Account, client: Client
+) -> None:
+    opening = account.deposit(
+        usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
+    )
+    async with new_uow() as uow:
+        await uow.transactions.append(opening)
+
+    async def redact_then_crash() -> None:
+        async with new_uow() as uow:
+            await uow.transactions.redact_client_name(client.id, placeholder="Anonymised client")
+            raise SimulatedCrashError
+
+    with pytest.raises(SimulatedCrashError):
+        await redact_then_crash()
+
+    async with new_uow() as uow:
+        loaded = await uow.transactions.get(opening.id)
+    assert loaded.client_name == "Ann Smith"
+
+
+# User deletes (CR 15): tombstones, applied on commit and dropped with a failed block.
+
+
+async def test_deleted_user_is_gone_after_commit(
+    storage: InMemoryStorage, new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+    async with new_uow() as uow:
+        await uow.users.delete(user.id)
+
+    assert user.id not in storage.users
+    # The committed storage never keeps tombstones: apply() turns them into removals.
+    assert storage.deleted_users == set()
+
+
+async def test_user_added_and_deleted_in_one_block_is_never_committed(
+    storage: InMemoryStorage, new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+        await uow.users.delete(user.id)
+
+    assert storage.users == {}
+
+
+async def test_delete_is_discarded_when_the_block_fails(
+    new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+    async def delete_then_crash() -> None:
+        async with new_uow() as uow:
+            await uow.users.delete(user.id)
+            raise SimulatedCrashError
+
+    with pytest.raises(SimulatedCrashError):
+        await delete_then_crash()
+
+    async with new_uow() as uow:
+        loaded = await uow.users.get(user.id)
+    assert loaded.id == user.id
+
+
+def test_apply_ignores_a_tombstone_for_an_unknown_user(
+    storage: InMemoryStorage, user: User
+) -> None:
+    storage.users[user.id] = user
+
+    storage.apply(InMemoryStorage(deleted_users={uuid4()}))
+
+    assert storage.users == {user.id: user}
+
+
 # Idempotency records (CR 12): staged and committed like every other write.
 
 

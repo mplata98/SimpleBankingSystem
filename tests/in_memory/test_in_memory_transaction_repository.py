@@ -1,5 +1,6 @@
 """Tests for banking.in_memory.transaction_repository (the ledger), through its Protocol."""
 
+import dataclasses
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Final
@@ -16,6 +17,8 @@ from helpers import FIXED_TIME, TEST_USER_ID, usd
 CLIENT_ID: Final = UUID(int=1)
 ACCOUNT_ID: Final = UUID(int=2)
 OTHER_ACCOUNT_ID: Final = UUID(int=3)
+OTHER_CLIENT_ID: Final = UUID(int=4)
+PLACEHOLDER: Final = "Anonymised client"
 
 HOUR_0: Final = FIXED_TIME
 HOUR_1: Final = FIXED_TIME + timedelta(hours=1)
@@ -23,8 +26,14 @@ HOUR_2: Final = FIXED_TIME + timedelta(hours=2)
 HOUR_3: Final = FIXED_TIME + timedelta(hours=3)
 
 
-def deposit_at(account_id: UUID, timestamp: datetime) -> Transaction:
-    """A 10.00 USD DEPOSIT on ``account_id`` at ``timestamp``.
+def deposit_at(
+    account_id: UUID,
+    timestamp: datetime,
+    *,
+    client_id: UUID = CLIENT_ID,
+    client_name: str = "Ann Smith",
+) -> Transaction:
+    """A 10.00 USD DEPOSIT on ``account_id`` at ``timestamp``, by Ann Smith unless told otherwise.
 
     Built directly rather than through Account, because these tests are about timestamps, and
     a fixed clock gives every transaction the same one. The ledger does not check that
@@ -32,8 +41,8 @@ def deposit_at(account_id: UUID, timestamp: datetime) -> Transaction:
     """
     return Transaction(
         account_id=account_id,
-        client_id=CLIENT_ID,
-        client_name="Ann Smith",
+        client_id=client_id,
+        client_name=client_name,
         type=TransactionType.DEPOSIT,
         amount=usd("10.00"),
         timestamp=timestamp,
@@ -241,6 +250,102 @@ async def test_changing_returned_list_does_not_change_ledger(new_uow: UnitOfWork
         relisted = await uow.transactions.list_by_account(ACCOUNT_ID)
 
     assert len(relisted) == 1
+
+
+# redact_client_name (CR 15): the one sanctioned change to the ledger, made by a hard close.
+
+
+async def test_redact_client_name_changes_only_the_name(new_uow: UnitOfWorkFactory) -> None:
+    # Equal timestamps on one account: the order can only come from the ledger's own order.
+    before = [deposit_at(ACCOUNT_ID, FIXED_TIME) for _ in range(3)]
+    async with new_uow() as uow:
+        for transaction in before:
+            await uow.transactions.append(transaction)
+
+    async with new_uow() as uow:
+        await uow.transactions.redact_client_name(CLIENT_ID, placeholder=PLACEHOLDER)
+
+    async with new_uow() as uow:
+        after = await uow.transactions.list_by_account(ACCOUNT_ID)
+    # Same entries in the same order, each equal to its old self but for client_name.
+    assert after == [dataclasses.replace(t, client_name=PLACEHOLDER) for t in before]
+
+
+async def test_redact_client_name_leaves_other_clients_untouched(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    own = deposit_at(ACCOUNT_ID, HOUR_0)
+    others = deposit_at(
+        OTHER_ACCOUNT_ID, HOUR_0, client_id=OTHER_CLIENT_ID, client_name="Ben Jones"
+    )
+    async with new_uow() as uow:
+        await uow.transactions.append(own)
+        await uow.transactions.append(others)
+
+    async with new_uow() as uow:
+        await uow.transactions.redact_client_name(CLIENT_ID, placeholder=PLACEHOLDER)
+
+    async with new_uow() as uow:
+        loaded = await uow.transactions.get(others.id)
+    assert loaded == others  # still "Ben Jones"
+
+
+async def test_redact_client_name_includes_entries_staged_in_this_block(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    async with new_uow() as uow:
+        staged = deposit_at(ACCOUNT_ID, HOUR_0)
+        await uow.transactions.append(staged)  # only staged, and still redacted
+        await uow.transactions.redact_client_name(CLIENT_ID, placeholder=PLACEHOLDER)
+
+    async with new_uow() as uow:
+        loaded = await uow.transactions.get(staged.id)
+    assert loaded.client_name == PLACEHOLDER
+
+
+async def test_redact_client_name_without_entries_stages_nothing(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    async with new_uow() as uow:
+        await uow.transactions.append(deposit_at(ACCOUNT_ID, HOUR_0))
+
+    async with new_uow() as uow:
+        await uow.transactions.redact_client_name(OTHER_CLIENT_ID, placeholder=PLACEHOLDER)
+        seen = repr(uow.transactions)
+
+    assert seen == "InMemoryTransactionRepository(transactions=1, staged=0)"
+
+
+async def test_redact_client_name_leaves_entries_showing_the_placeholder_alone(
+    new_uow: UnitOfWorkFactory,
+) -> None:
+    async with new_uow() as uow:
+        await uow.transactions.append(deposit_at(ACCOUNT_ID, HOUR_0, client_name=PLACEHOLDER))
+
+    async with new_uow() as uow:
+        await uow.transactions.redact_client_name(CLIENT_ID, placeholder=PLACEHOLDER)
+        seen = repr(uow.transactions)
+
+    assert seen == "InMemoryTransactionRepository(transactions=1, staged=0)"
+
+
+@pytest.mark.parametrize(
+    ("client_id", "placeholder", "message"),
+    [
+        (str(CLIENT_ID), PLACEHOLDER, "client_id must be a UUID, not str"),
+        (CLIENT_ID, None, "placeholder must be a str, not NoneType"),
+    ],
+    ids=["str-client-id", "none-placeholder"],
+)
+async def test_redact_client_name_with_wrong_types_raises_type_error(
+    new_uow: UnitOfWorkFactory, client_id: object, placeholder: object, message: str
+) -> None:
+    async with new_uow() as uow:
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await uow.transactions.redact_client_name(
+                client_id,  # type: ignore[arg-type]  # runtime guard
+                placeholder=placeholder,  # type: ignore[arg-type]  # runtime guard
+            )
 
 
 def test_transaction_repository_repr_shows_counts() -> None:

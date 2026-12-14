@@ -1,12 +1,12 @@
 # Architecture
 
-> **Status:** in progress. CR 01 (money and currencies), CR 02 (client), CR 03 (accounts and
-> transactions), CR 04 (repositories and unit of work), CR 05 (`Bank` for clients and
-> accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
-> reports), CR 09 (API foundation, errors and client endpoints), CR 10 (API for money
-> operations, statements and reports), CR 11 (authentication and roles), CR 12 (idempotency
-> keys), CR 13 (admin audit log) and CR 14 (closing accounts and clients) are implemented; the
-> rest is planned.
+> **Status:** every version 1.0.0 change request is implemented: CR 01 (money and
+> currencies), CR 02 (client), CR 03 (accounts and transactions), CR 04 (repositories and unit
+> of work), CR 05 (`Bank` for clients and accounts), CR 06 (deposits and withdrawals), CR 07
+> (transfers), CR 08 (statements and reports), CR 09 (API foundation, errors and client
+> endpoints), CR 10 (API for money operations, statements and reports), CR 11 (authentication
+> and roles), CR 12 (idempotency keys), CR 13 (admin audit log), CR 14 (closing accounts and
+> clients) and CR 15 (hard close). CR 16 (SQLite persistence) was dropped.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -141,16 +141,22 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     raises `InvalidClientNameError`, whose message gives only the reason (`Invalid client name:
     must not be empty`), **never the name itself**: names are personal data, and messages end up
     in logs. A failed `rename()` keeps the old name.
-  - **`status`** is a `ClientStatus` `StrEnum`: `ACTIVE` (the default) or `CLOSED`. `ANONYMISED`
-    comes with CR 15. It is a read-only `@property` backed by `_status` (CR 14; a plain attribute
-    before, and no reader changed when it became a property), and changes only through
-    **`close()`**, which raises `ClientClosedError` unless the client is `ACTIVE`. There is no
-    reopening.
+  - **`status`** is a `ClientStatus` `StrEnum`: `ACTIVE` (the default), `CLOSED` or
+    `ANONYMISED` (CR 15). It is a read-only `@property` backed by `_status` (CR 14; a plain
+    attribute before, and no reader changed when it became a property), and changes only through
+    **`close()`**, which raises `ClientClosedError` unless the client is `ACTIVE`, and
+    **`anonymise()`** (CR 15). There is no reopening and no way back from `ANONYMISED`.
   - **A closed client is frozen (CR 14):** `rename()` raises `ClientClosedError` (checked before
     the name), and `Account.open` refuses it. Both use "not `ACTIVE`", so an `ANONYMISED` client
-    (CR 15) is refused too. `Client` holds no money and doesn't know its accounts, so
-    `close()` checks only the client itself; `Bank.close_client` pays out and closes the
+    is refused too, with the same error. `Client` holds no money and doesn't know its accounts,
+    so `close()` checks only the client itself; `Bank.close_client` pays out and closes the
     accounts.
+  - **`anonymise()` (CR 15, the hard close):** replaces the name with the constant
+    `ANONYMISED_CLIENT_NAME` (`"Anonymised client"`, the same for every client) and sets
+    `ANONYMISED`. It raises `ClientAnonymisedError` for an anonymised client, then
+    `ClientNotClosedError` unless the client is `CLOSED` ("not `CLOSED`", so a status added later
+    is refused too). The old name is not kept anywhere. `Bank.anonymise_client` deletes the login
+    and redacts the ledger in the same unit of work.
 - **Account:** one currency. A client may have several accounts, including several in the same
   currency. `balance` is a read-only `@property`. `deposit()`, `withdraw()` and `transfer_to()`
   change it and **return** the `Transaction`(s). They don't store history. Details (implemented
@@ -199,8 +205,9 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   `(account, opening_transaction | None)`: `None` for a zero balance, `InvalidAmountError` for a
   negative one.
 - **Transaction** (frozen dataclass): `id`, `account_id`, `client_id`, `client_name` (snapshot for
-  humans, kept after a rename), `type`, `amount`, `timestamp` (UTC), `balance_after`,
-  `performed_by` (the ID of the `User` who made it), optional `transfer_id` and `title`.
+  humans, kept after a rename; a hard close redacts it to the placeholder, CR 15), `type`,
+  `amount`, `timestamp` (UTC), `balance_after`, `performed_by` (the ID of the `User` who made
+  it), optional `transfer_id` and `title`.
   Types: `DEPOSIT`, `WITHDRAWAL`, `TRANSFER_OUT`, `TRANSFER_IN`, `CLOSING_PAYOUT`. Details
   (implemented in `transaction.py`, CR 03):
   - **Frozen, slotted and `kw_only`:** immutable, with value equality and a hash; every field is
@@ -276,7 +283,8 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     (CR 14), changed only by **`deactivate()`**, which is one-way and idempotent (deactivating
     twice changes nothing; unlike a second `close()`, there is no request it could reject).
     `Bank.close_client` disables a closed client's login. The login is kept, not deleted, so a
-    closed client's **username stays taken** until CR 15 deletes the login. Every constructor
+    closed client's **username stays taken** until a hard close (`Bank.anonymise_client`, CR 15)
+    deletes the login; then the username is free for a new user. Every constructor
     argument is keyword-only: `username` and `password_hash` are both `str` at runtime and easy
     to swap.
   - **`role`** is a `Role` `StrEnum`, `ADMIN` or `CUSTOMER`. A customer must have a `client_id`
@@ -368,8 +376,8 @@ Details (implemented in `bank.py`, CR 05):
   `statement` call it right after their lookup; the money methods call it inside
   `_require_accessible` before any lock (see [Concurrency](#concurrency)). `Bank` never checks
   *roles* for its admin methods (`create_client`, `rename_client`, `open_account`,
-  `close_account`, `close_client`, `list_clients`, `get_client`, `balances_report`,
-  `audit_log`): the API guards their endpoints with `require_admin`.
+  `close_account`, `close_client`, `anonymise_client`, `list_clients`, `get_client`,
+  `balances_report`, `audit_log`): the API guards their endpoints with `require_admin`.
 - **Users (CR 11).** `create_client(name, *, username, password_hash, performed_by)` builds the
   `Client` (`performed_by`'s type checked first, then the name) and its customer `User`, and stores both in **one** unit of work: a taken
   username (`UsernameTakenError`) stores no client either. `create_admin(username,
@@ -397,11 +405,22 @@ Details (implemented in `bank.py`, CR 05):
   it closes and one `CLIENT_CLOSED` (`{"user_id": <the disabled login's ID>}`) go into the same
   unit of work, after the writes; no amounts (the payouts are ledger entries with
   `performed_by`). Check order: ID guards, unknown client, the locks, then `ClientClosedError`,
-  *then* the login lookup, so an already closed (or CR 15 anonymised, login-less) client is a
+  *then* the login lookup, so an already closed (or anonymised, login-less) client is a
   409. A client without a login under an active client is a broken invariant, so
   `close_client` raises `RuntimeError` (a 500), never the 401-mapped `UserNotFoundError`:
   `UserRepository.get_by_client` returns `None` rather than raising. Closing the last account
   doesn't close the client.
+- **Hard close (CR 15).** `anonymise_client(client_id, *, performed_by)` takes **only the
+  client's lock** (after the usual existence check), and in **one** unit of work calls
+  `client.anonymise()`, deletes the login (`users.delete`), redacts the client's name snapshots
+  in the ledger (`transactions.redact_client_name(client_id, placeholder=client.name)`), stores
+  the client and appends a `CLIENT_ANONYMISED` audit entry (`{"user_id": <the deleted login's
+  ID>}`). Check order: ID guards, unknown client (`ClientNotFoundError`, before the lock), then
+  `ClientAnonymisedError`, then `ClientNotClosedError`, *then* the login lookup (`RuntimeError`
+  for a closed client without a login, a broken invariant), then the writes. The status check
+  comes first so a second hard close is a 409, not the 500 meant for a broken invariant. No
+  account lock: once `CLOSED` is committed, a client's balances and ledger entries can't change
+  (lock invariant 2 under [Concurrency](#concurrency)).
 - **Reads (CR 08):** `statement` and `balances_report` each read everything in **one** unit of
   work and take **no lock**. A reader can't see half an operation, because a commit is a few
   `dict.update` calls with no `await`. Strictly, the in-memory unit of work reads committed data
@@ -421,8 +440,12 @@ here. Its value in this project is learning the patterns in a codebase small eno
   CR 04 adds the first three as async `Protocol`s in `repositories.py`, with dict-backed
   implementations in `in_memory/`; CR 11 adds users, CR 12 idempotency records, CR 13 the audit
   log.
-- The ledger and the audit log are **append-only**: no updates or deletes, ever. Transactions are linked to accounts
-  by ID, and are not an attribute of `Account`.
+- The ledger is **append-only, with one exception**: entries are never deleted and no field of
+  an entry changes, except that a hard close (CR 15) redacts a client's `client_name` snapshots
+  through the one narrow method `redact_client_name`. There is no general update or delete.
+  Transactions are linked to accounts by ID, and are not an attribute of `Account`.
+- The audit log is **strictly append-only**: no updates or deletes, ever (it holds no personal
+  data, so a hard close has nothing to erase from it).
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
   block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
   ledger entries) **atomic**. With a database it would map onto a real database transaction.
@@ -449,12 +472,32 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   block sees its own staged changes, and other blocks see committed data only.
 - **Commit on normal exit, discard on any exception** (including `asyncio.CancelledError`).
   `__aexit__` returns `None`, so the exception propagates. The commit is one `dict.update` call
-  per repository, with no `await` and no validation (every check ran when the change was staged), so it can't
+  per repository (and, since CR 15, a `pop` per deleted user), with no `await` and no validation (every check ran when the change was staged), so it can't
   fail halfway and no other task can see it half-applied.
-- **`add` / `update` / `append`, no deletes.** `add` and `append` of an existing ID raise
-  `ValueError`; `update` of an unknown ID raises `ClientNotFoundError` / `AccountNotFoundError`, as
-  does `get`. Writes check the argument type (`TypeError`). Listing an unknown client's accounts
-  gives an empty list: the repository doesn't check references, `Bank` does.
+- **`add` / `update` / `append`; one delete (users) and one redaction (the ledger).** `add` and
+  `append` of an existing ID raise `ValueError`; `update` of an unknown ID raises
+  `ClientNotFoundError` / `AccountNotFoundError`, as does `get`. Writes check the argument type
+  (`TypeError`). Listing an unknown client's accounts gives an empty list: the repository
+  doesn't check references, `Bank` does. Since CR 15, `UserRepository.delete(user_id)` and
+  `TransactionRepository.redact_client_name(client_id, *, placeholder)` exist for the hard
+  close only; each takes IDs, so a database would do it in one statement (`DELETE ... WHERE id
+  = ?`, `UPDATE transactions SET client_name = ? WHERE client_id = ?`).
+- **Deletes through the `ChainMap`: tombstones (CR 15).** `ChainMap(staged, committed)` can't
+  delete a committed entry (`del` and `pop` reach only the staged map). So a unit of work's
+  staging `InMemoryStorage` has a `deleted_users: set[UUID]`: `InMemoryUserRepository.delete`
+  unstages the user (if staged) and adds its ID to that set, every read of the repository skips
+  IDs in it (`_exists`, `_live_users`; a username deleted in the block is free again in the same
+  block), and `InMemoryStorage.apply()` removes them from the committed users on commit,
+  **after** the users' update (`pop(user_id, None)`, so it can't fail halfway). A failed block
+  drops the set with the rest of its staging area. The committed storage's set is always
+  empty. Like any "deleted" flag in a hand-written unit of work, a tombstone holds only if
+  nobody writes the row back: `apply()` is an upsert, so lock invariant 1 (every write to a
+  client or its login holds the client's lock) is what keeps a deleted login deleted.
+- **The ledger redaction (CR 15)** writes a `dataclasses.replace(entry, client_name=...)` copy
+  of each of the client's entries (the same ID, every other field kept) into the staged layer,
+  where it shadows the committed entry; `apply()`'s `dict.update` then replaces the value but
+  keeps the key's position, so the ledger's order (and so equal-timestamp order in statements)
+  is unchanged. Entries already showing the placeholder are left alone.
 - **Ledger lookup by ID (CR 12):** `get(transaction_id)` returns the entry (staged ones included)
   or raises `TransactionNotFoundError`, like the other repositories' `get`. A replay reads its
   original transaction with it.
@@ -468,8 +511,9 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
 - **Users (CR 11):** `UserRepository` has `add`, `get` and `get_by_username` (an exact match;
   `Bank` lowercases), and since CR 14 `update(user)` (`UserNotFoundError` for an unknown ID; no
   username check, because `username` is `Final`) and `get_by_client(client_id)`, which returns
-  the client's login or `None` (from CR 15 an anonymised client has none, which is normal, and
-  `UserNotFoundError` means 401 at the API). `add` raises `UsernameTakenError` if
+  the client's login or `None` (an anonymised client has none, which is normal, and
+  `UserNotFoundError` means 401 at the API); since CR 15 also `delete(user_id)` (tombstones,
+  above). `add` raises `UsernameTakenError` if
   another user, committed or staged in the same block, has the username; the check scans every
   user (O(n), fine in memory; a database would use a unique index). Users are deep-copied like
   clients.
@@ -495,7 +539,8 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   audited either: only the lifespan calls it, so no admin performs it. Appends need no lock: each
   is a new `uuid4` key in the block's own staging dict, with no read-check-write.
 - **No personal data in the audit log.** `details` hold IDs and codes only, never names,
-  usernames or titles: the log is append-only, so a hard close (CR 15) could not erase them.
+  usernames or titles: the log is strictly append-only, so a hard close (CR 15) could never
+  erase them.
   `Bank.audit_log(*, limit=50, offset=0)` returns an `AuditLogPage` (entries, total, limit,
   offset) read in one block; it checks the page itself (`TypeError` / `ValueError`, a `bool` is
   not an `int` here), because Python callers bypass the API's query model.
@@ -511,10 +556,25 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   different accounts run concurrently (interleaved on one event loop, not in parallel: see
   [08-async.md §1](../python-guide/08-async.md#1-the-mental-model)).
 - **Transfers take both locks in sorted account-ID order**, which prevents deadlocks.
-- **One `asyncio.Lock` per client (CR 14)** for the writes that change a client or the set of
-  its accounts: `rename_client`, `open_account`, `close_client`. **The global lock order: a
-  client's lock first, then account locks in sorted ID order; never a client lock while
-  holding an account lock.**
+- **One `asyncio.Lock` per client (CR 14)** for the writes that change a client, its login or
+  the set of its accounts: `rename_client`, `open_account`, `close_client`, `anonymise_client`
+  (CR 15). **The global lock order: a client's lock first, then account locks in sorted ID
+  order; never a client lock while holding an account lock.**
+- **Two lock invariants that later CRs must keep (written down in CR 15):**
+  1. **Every write to a client record or to a customer's login (`clients.update`,
+     `users.update`, `users.delete`) holds that client's lock**, which encloses the commit. In
+     memory, `apply()` is an upsert: a stale update staged before a hard close and committed
+     after it would bring the deleted login (or the erased name) back. A future password
+     change, re-activation or "unlock user" must take the client's lock too. Admin logins have
+     no client and are never deleted, so they are outside this rule.
+  2. **No ledger entry is ever appended for a `CLOSED` account** (`Account` checks its status
+     inside the account lock), and no account is opened for a non-active client
+     (`open_account`, under the client lock). So once `CLOSED` is committed, a client's ledger
+     entries are final, and `anonymise_client` needs no account lock. A race test pins this.
+- **`_users_lock` is not taken by a delete (CR 15).** It protects one invariant, unique
+  usernames, during the read-check-write of a creation. A delete can only free a username, never
+  create a duplicate: a creation racing it reads the username either taken (nothing stored) or
+  free after the commit (stored), both correct. Leaving it out keeps the lock order unchanged.
 - Validation happens before any change, and the Unit of Work guarantees all-or-nothing.
 - **Single server instance only** (owner's decision): in-memory locks don't work across processes.
   Multi-instance safety would need database-level locking and is out of scope.
@@ -768,6 +828,32 @@ Details (implemented, CR 14):
   checks, and the request did succeed. Any new operation gets `409 account_closed`.
 - **No `Idempotency-Key` on the close endpoints:** a repeated close is simply a 409.
 
+Details (implemented, CR 15):
+
+- **Endpoint:** `POST /api/v1/clients/{client_id}/anonymise`, admin only, `200 OK` with the
+  anonymised `ClientOut` (`name: "Anonymised client"`, `status: "ANONYMISED"`). An active client
+  is `409 client_not_closed` (a hard close only after a soft close); a second hard close is
+  `409 client_anonymised`. No `Idempotency-Key`, like the close endpoints.
+- **What is erased:** the client's name (replaced by `"Anonymised client"`), its customer login
+  as a whole (username, password hash; deleted, so the username is free again and an old token
+  or the old password gets 401), and the `client_name` snapshots on the client's own ledger
+  entries (redacted to the placeholder, so statements and `str(transaction)` show it).
+- **What is kept:** the client's ID and record (status `ANONYMISED`), every account, and every
+  ledger entry with its ID, account, client ID, type, amount, timestamp, `balance_after`,
+  `performed_by` (a user ID, now of a deleted login), `transfer_id` and **title**. Titles are
+  kept on purpose: a title is the payment reference, shared with the counterparty's entry.
+  **Known limit:** a title is free text and may contain a name; title redaction would be a
+  later CR. Other clients' entries are untouched: each entry's `client_name` is its own
+  account owner's. The audit log (IDs only), idempotency records (IDs and a digest) and the
+  lock registries (IDs) hold nothing to erase.
+- **Irreversible and audited:** the old name is stored nowhere; a `CLIENT_ANONYMISED` entry
+  records the admin and the deleted login's ID. A keyed retry of an operation from before the
+  close still replays (CR 12), and returns the redacted ledger entry (over HTTP the JSON is
+  unchanged: `TransactionOut` never shows `client_name`).
+- **The placeholder is a valid name.** An admin could give an active client the name
+  `"Anonymised client"`; `status` is what tells them apart. Reserving the name would be a later
+  change.
+
 ## HTTP API (FastAPI)
 
 Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastapi.md)):
@@ -893,7 +979,7 @@ status's standard meaning next to what each of our codes means. Mapping happens 
 | 403 | customer calling an admin endpoint | `forbidden` |
 | 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found`, `transaction_not_found` (no endpoint today) |
 | 405 | wrong HTTP method for an existing path | `method_not_allowed` |
-| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `idempotency_key_in_use`, `account_not_empty`, `client_closed`, `client_not_closed` (CR 15) |
+| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `idempotency_key_in_use`, `account_not_empty`, `client_closed`, `client_not_closed`, `client_anonymised` |
 | 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `invalid_username`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
 | 500 | unexpected bug (details only in the server log) | `internal_error` |
 | other | any other framework HTTP error, keeping its status | `http_error` |
@@ -925,7 +1011,8 @@ BankingError
 ├── AccountNotEmptyError       # closing an account that still holds money: 409 (CR 14)
 ├── ClientClosedError          # closing, renaming or opening an account for a closed client:
 │                              #   409 (CR 14; a closed account reuses AccountClosedError)
-└── (hard-close errors)        # client not closed (CR 15)
+├── ClientNotClosedError       # anonymising a client that is still active: 409 (CR 15)
+└── ClientAnonymisedError      # anonymising a client a second time: 409 (CR 15)
 ```
 
 ## Roadmap
@@ -978,6 +1065,9 @@ a separate Django project) is also out of scope for now.
 | Only successful operations remembered (CR 12) | A failure changed nothing, so re-running it is safe; storing errors would need a write outside the discarded unit of work. |
 | Record holds the transaction ID and a digest, not the response (CR 12) | No personal data in a store that is never purged; the ledger stays the one source of truth, and a replay is byte-identical. |
 | Soft close; hard close anonymises | Financial records are never deleted; personal data can be. |
+| A hard close redacts the ledger's name snapshots (CR 15) | The name is personal data and the snapshot only a display copy; one narrow `redact_client_name` keeps every financial field and the order, so the ledger is "append-only, with one exception" while the audit log stays strictly append-only. |
+| Tombstones for deleting a login (CR 15) | `ChainMap` can't delete a committed entry; a set of deleted IDs that reads skip and `apply()` processes after the update keeps deletes staged, read-your-writes and all-or-nothing. A `None` sentinel would widen the users dict's type for every reader. |
+| Transfer titles kept by a hard close (CR 15) | A title is the payment reference, on both halves of a transfer; erasing it would change the other client's statement. Known limit: free text may hold a name. |
 | Close rules in the domain, orchestration in `Bank` (CR 14) | "Only an empty account closes" and "closed twice is an error" are facts about one object (`Account.close`, `Client.close`); paying out, closing every account and disabling the login atomically spans four records, so `Bank.close_client` does it in one unit of work. |
 | A `CLOSING_PAYOUT` titled "Paid out externally", not a `WITHDRAWAL` (CR 14) | The ledger says *why* money left; the title shows it in statements and the API with no schema change. |
 | A per-client lock, taken before any account lock (CR 14) | Serialises rename, open account and close for one client; one global order (client, then sorted accounts) keeps it deadlock-free. |

@@ -44,17 +44,28 @@ class InMemoryStorage:
     # Keyed by (user ID, idempotency key): keys are scoped per user (CR 12).
     idempotency: dict[tuple[UUID, str], IdempotencyRecord] = field(default_factory=dict)
     audit_log: dict[UUID, AuditEntry] = field(default_factory=dict)
+    # A staging area's pending user deletes (CR 15, tombstones). Always empty in the
+    # committed storage: apply() turns them into removals and never copies the set.
+    deleted_users: set[UUID] = field(default_factory=set)
 
     def apply(self, changes: "InMemoryStorage") -> None:
-        """Copy every entry of ``changes`` into this storage.
+        """Copy every entry of ``changes`` into this storage, then remove its deleted users.
 
         Plain dict updates with no ``await`` and no validation: nothing can fail halfway, and no
-        other coroutine can run in between, so a commit is all or nothing.
+        other coroutine can run in between, so a commit is all or nothing. It is an upsert, so
+        writers of the same record must be serialised (Bank: every write to a client or its
+        login holds the client's lock): a stale update committed after a delete would bring
+        the deleted user back.
         """
         self.clients.update(changes.clients)
         self.accounts.update(changes.accounts)
         self.transactions.update(changes.transactions)
         self.users.update(changes.users)
+        # After the update, not before: a user staged and deleted in the same block (if it
+        # was ever left staged) must not be committed.
+        for user_id in changes.deleted_users:
+            # pop with a default, never del: apply() must not be able to fail halfway.
+            self.users.pop(user_id, None)
         self.idempotency.update(changes.idempotency)
         self.audit_log.update(changes.audit_log)
 
@@ -176,7 +187,9 @@ class InMemoryUnitOfWork:
         self._transactions = InMemoryTransactionRepository(
             committed=self._storage.transactions, staged=staging.transactions
         )
-        self._users = InMemoryUserRepository(committed=self._storage.users, staged=staging.users)
+        self._users = InMemoryUserRepository(
+            committed=self._storage.users, staged=staging.users, deleted=staging.deleted_users
+        )
         self._idempotency = InMemoryIdempotencyRepository(
             committed=self._storage.idempotency, staged=staging.idempotency
         )

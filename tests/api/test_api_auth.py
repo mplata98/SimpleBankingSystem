@@ -9,6 +9,7 @@ import jwt
 import pytest
 
 from banking.account import Account
+from banking.api.settings import Settings
 from banking.bank import Bank
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import Role, User
@@ -19,6 +20,7 @@ from helpers import (
     TEST_USER_ID,
     add_client,
     assert_problem,
+    bearer,
 )
 
 LOGIN = "/api/v1/auth/token"
@@ -151,6 +153,48 @@ async def test_closed_clients_login_returns_401_like_a_wrong_password(
     assert_problem(response, status=401, code="not_authenticated")
     # The same answer as a wrong password: nothing tells the client is closed.
     assert response.json() == wrong.json()
+
+
+async def test_anonymised_clients_login_still_returns_401_like_a_wrong_password(
+    anonymous_api: httpx.AsyncClient, bank: Bank, opened_account: Account
+) -> None:
+    # A regression test: anonymising keeps CR 14's answer. It can't tell "deleted" from
+    # "disabled" (both give this 401); the next test can.
+    wrong = await anonymous_api.post(LOGIN, data=credentials(password="wrong-password-0000"))
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+    await bank.anonymise_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    response = await anonymous_api.post(LOGIN, data=credentials())
+
+    assert_problem(response, status=401, code="not_authenticated")
+    assert response.json() == wrong.json()
+
+
+async def test_old_token_and_password_fail_after_the_username_is_registered_again(
+    api: httpx.AsyncClient,
+    anonymous_api: httpx.AsyncClient,
+    opened_account: Account,
+    customer: User,
+    settings: Settings,
+) -> None:
+    old_token = bearer(customer, settings)  # ann.smith's, minted before the hard close
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/anonymise")
+    new_password = "new-password-0000"
+
+    # Only possible because the login was deleted: a disabled login keeps its username.
+    registered = await api.post(
+        "/api/v1/clients",
+        json={"name": "Ann Smith", "username": "ann.smith", "password": new_password},
+    )
+
+    assert registered.status_code == 201
+    # Tokens carry the user ID, never the username: the old one names a user that is gone.
+    assert (await anonymous_api.get("/api/v1/me", headers=old_token)).status_code == 401
+    old_login = await anonymous_api.post(LOGIN, data=credentials())  # TEST_PASSWORD
+    assert_problem(old_login, status=401, code="not_authenticated")
+    new_login = await anonymous_api.post(LOGIN, data=credentials(password=new_password))
+    assert new_login.status_code == 200
 
 
 async def test_login_without_password_returns_422_validation_error(

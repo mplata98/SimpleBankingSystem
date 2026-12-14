@@ -93,7 +93,12 @@ class AccountRepository(Protocol):
 
 
 class TransactionRepository(Protocol):
-    """The ledger: append-only. There is deliberately no update or delete."""
+    """The ledger: append-only, with one exception.
+
+    Entries are never deleted, and no field of an entry ever changes, except that a hard
+    close (CR 15) redacts a client's name snapshots with redact_client_name(). There is
+    deliberately no general update or delete.
+    """
 
     async def append(self, transaction: Transaction) -> None:
         """Stage a new ledger entry.
@@ -127,6 +132,19 @@ class TransactionRepository(Protocol):
         Raises:
             TypeError: If a bound is not a datetime.
             ValueError: If a bound is naive (no time zone), or start is after end.
+        """
+        ...
+
+    async def redact_client_name(self, client_id: UUID, *, placeholder: str) -> None:
+        """Stage the client's entries with client_name replaced by placeholder.
+
+        Only client_name changes: ID, account, type, amount, timestamp, balance_after,
+        performed_by, transfer_id and title are kept, and no entry is added or removed.
+        Entries that already show the placeholder are left alone; a client without
+        entries stages nothing. Only a hard close calls it.
+
+        Raises:
+            TypeError: If client_id is not a UUID or placeholder is not a str.
         """
         ...
 
@@ -172,8 +190,21 @@ class UserRepository(Protocol):
     async def get_by_client(self, client_id: UUID) -> User | None:
         """Return a copy of the client's customer login, or None if the client has none.
 
-        None rather than an error, like IdempotencyRepository.get: from CR 15 an anonymised
-        client has no login, which is normal. (And UserNotFoundError means 401 at the API.)
+        None rather than an error, like IdempotencyRepository.get: an anonymised client has no
+        login, which is normal. (And UserNotFoundError means 401 at the API.)
+        """
+        ...
+
+    async def delete(self, user_id: UUID) -> None:
+        """Stage the user's removal: no lookup in this unit of work finds it any more.
+
+        Only a hard close (CR 15) deletes a login. Its username becomes free. Callers must
+        serialise every write to this user (Bank: the client's lock): an update staged
+        elsewhere and committed after the delete would restore the user.
+
+        Raises:
+            TypeError: If user_id is not a UUID.
+            UserNotFoundError: If no user has this ID.
         """
         ...
 
@@ -202,7 +233,8 @@ class IdempotencyRepository(Protocol):
 
 
 class AuditLogRepository(Protocol):
-    """The audit log: append-only, like the ledger. There is deliberately no update or delete."""
+    """The audit log: strictly append-only, no update or delete, ever (unlike the ledger,
+    whose name snapshots a hard close redacts)."""
 
     async def append(self, entry: AuditEntry) -> None:
         """Stage a new entry.

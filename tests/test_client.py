@@ -1,19 +1,29 @@
 """Tests for banking.client: ClientStatus and Client."""
 
 import re
+from collections.abc import Callable
 from uuid import UUID
 
 import pytest
 
-from banking.client import Client, ClientStatus
-from banking.exceptions import ClientClosedError, InvalidClientNameError
+from banking.client import ANONYMISED_CLIENT_NAME, Client, ClientStatus
+from banking.exceptions import (
+    ClientAnonymisedError,
+    ClientClosedError,
+    ClientNotClosedError,
+    InvalidClientNameError,
+)
 
 # ---------- ClientStatus ----------
 
 
-def test_client_status_has_exactly_active_and_closed() -> None:
-    assert list(ClientStatus) == [ClientStatus.ACTIVE, ClientStatus.CLOSED]
-    assert [status.value for status in ClientStatus] == ["ACTIVE", "CLOSED"]
+def test_client_status_has_exactly_active_closed_and_anonymised() -> None:
+    assert list(ClientStatus) == [
+        ClientStatus.ACTIVE,
+        ClientStatus.CLOSED,
+        ClientStatus.ANONYMISED,
+    ]
+    assert [status.value for status in ClientStatus] == ["ACTIVE", "CLOSED", "ANONYMISED"]
 
 
 # ---------- Construction: ID, status, name ----------
@@ -202,6 +212,71 @@ def test_rename_closed_client_checks_the_status_before_the_name() -> None:
 
     with pytest.raises(ClientClosedError):
         client.rename("")
+
+
+# ---------- Anonymise (CR 15: hard close) ----------
+
+
+@pytest.fixture
+def closed_client(client: Client) -> Client:
+    """Ann Smith, closed: the only state that can be anonymised."""
+    client.close()
+    return client
+
+
+def test_anonymised_client_name_is_a_valid_client_name() -> None:
+    # The placeholder passes the same rules as any name: 17 characters, nothing to strip.
+    assert Client(ANONYMISED_CLIENT_NAME).name == "Anonymised client"
+
+
+def test_anonymise_closed_client_replaces_name_and_marks_it_anonymised(
+    closed_client: Client,
+) -> None:
+    closed_client.anonymise()
+
+    assert closed_client.name == "Anonymised client"
+    assert closed_client.status is ClientStatus.ANONYMISED
+
+
+def test_anonymise_active_client_raises_client_not_closed_and_keeps_name(client: Client) -> None:
+    with pytest.raises(
+        ClientNotClosedError,
+        match=re.escape(f"Client {client.id} is not closed; close it before anonymising"),
+    ):
+        client.anonymise()
+
+    assert client.name == "Ann Smith"
+    assert client.status is ClientStatus.ACTIVE
+
+
+def test_anonymise_twice_raises_client_anonymised(closed_client: Client) -> None:
+    closed_client.anonymise()
+
+    with pytest.raises(
+        ClientAnonymisedError, match=re.escape(f"Client {closed_client.id} is already anonymised")
+    ):
+        closed_client.anonymise()
+
+    assert closed_client.status is ClientStatus.ANONYMISED
+
+
+@pytest.mark.parametrize(
+    "action",
+    [lambda client: client.rename("Ann Jones"), lambda client: client.close()],
+    ids=["rename", "close"],
+)
+def test_anonymised_client_cannot_be_renamed_or_closed(
+    closed_client: Client, action: Callable[[Client], None]
+) -> None:
+    closed_client.anonymise()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {closed_client.id} is closed")):
+        action(closed_client)
+
+    assert (closed_client.name, closed_client.status) == (
+        "Anonymised client",
+        ClientStatus.ANONYMISED,
+    )
 
 
 # ---------- repr and str ----------

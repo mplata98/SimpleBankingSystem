@@ -540,7 +540,26 @@ while the committed dicts stay untouched until `__aexit__` applies them. Java ha
 equivalent (you would write an "overlay map" by hand). Python's own name lookup works the same
 way: locals, then globals, then builtins. One limit: `del view[key]` deletes only from the first
 map, and raises `KeyError` if the key exists only in a later one, so a `ChainMap` can't express
-"delete a committed entry". That suits the append-only ledger.
+"delete a committed entry".
+
+Two CR 15 changes (the hard close) show how far the overlay goes:
+
+- **Replacing a committed entry needs nothing extra.** The ledger's one sanctioned change,
+  `redact_client_name`, writes a redacted copy under the *same* key into the staged map, where it
+  shadows the committed entry; on commit, `dict.update` replaces the value and keeps the key's
+  position (dicts keep insertion order, like Java's `LinkedHashMap`), so the ledger's order is
+  unchanged. Otherwise the ledger stays append-only.
+- **A delete needs tombstones.** Deleting a login is expressed as a set of deleted IDs in the
+  staging area ([`InMemoryStorage.deleted_users`](../../src/banking/in_memory/unit_of_work.py)).
+  Every read of [`InMemoryUserRepository`](../../src/banking/in_memory/user_repository.py)
+  skips those IDs (read-your-writes: the username is free again inside the same block), and
+  `apply()` removes them from the committed users on commit, *after* the users' update, with
+  `pop(user_id, None)` so it can't fail halfway. A failed block simply forgets the set. It is
+  the "deleted" flag of a hand-written unit of work, with that pattern's weakness: `apply()` is an
+  upsert, so a stale update of the same user staged by another block and committed later would
+  bring the user back. **A tombstone is only as good as the rule that serialises every writer of
+  that record:** here, every write to a client or its login holds the client's lock. A database
+  would do better: its `UPDATE` of a deleted row matches nothing.
 
 ### `@asynccontextmanager`: the shorter alternative
 

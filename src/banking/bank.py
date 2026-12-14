@@ -96,20 +96,24 @@ class Bank:
     Authorization (CR 11) is split. The account methods take the acting user (``actor``) and
     check that they may operate the account: an admin any account, a customer only their own.
     "Not yours" raises the same AccountNotFoundError as an unknown ID. The admin methods
-    (create_client, rename_client, open_account, close_account, close_client, list_clients,
-    get_client, balances_report, audit_log) check no role: the API guards their endpoints with
-    the admin role.
+    (create_client, rename_client, open_account, close_account, close_client,
+    anonymise_client, list_clients, get_client, balances_report, audit_log) check no role: the
+    API guards their endpoints with the admin role.
 
-    Audit log (CR 13): create_client, rename_client, open_account, close_account and
-    close_client take performed_by, the admin's user ID, and stage their AuditEntry(s) in the
-    action's own unit of work, so the action and its entries are stored together or not at all.
-    Money operations are not audited: the ledger records them with performed_by. audit_log()
-    reads the log, newest first.
+    Audit log (CR 13): create_client, rename_client, open_account, close_account,
+    close_client and anonymise_client take performed_by, the admin's user ID, and stage their
+    AuditEntry(s) in the action's own unit of work, so the action and its entries are stored
+    together or not at all. Money operations are not audited: the ledger records them with
+    performed_by. audit_log() reads the log, newest first.
 
     Closing (CR 14): close_account closes an empty account; close_client pays out and closes
     every account of a client, closes the client and disables its login, all in one unit of
-    work. Nothing is deleted: closed clients and accounts stay readable. Client writes
-    (rename_client, open_account, close_client) hold a per-client lock. The lock order is
+    work. Nothing financial is deleted: closed clients and accounts stay readable. A hard close
+    (CR 15), anonymise_client, then erases a closed client's name, deletes its login and
+    redacts its name snapshots in the ledger; every ledger entry stays. Client writes
+    (rename_client, open_account, close_client, anonymise_client) hold a per-client lock, and
+    every write to a client or to its customer login holds that client's lock (storage commits
+    are upserts, so a stale write committed later would undo a delete). The lock order is
     always a client's lock first, then account locks in sorted ID order; a client lock is never
     taken while holding an account lock.
 
@@ -138,10 +142,11 @@ class Bank:
         # try-lock here. Entries are removed when the operation ends, so the set never holds
         # more than the requests running right now.
         self._keys_in_flight: Final[set[tuple[UUID, str]]] = set()
-        # One lock per client (CR 14) for the writes that change a client or the set of its
-        # accounts: rename_client, open_account and close_client. Always taken *before* any
-        # account lock and never while holding one, so it can't close a cycle with a transfer.
-        # A registry of its own: client and account IDs never share a lock by accident.
+        # One lock per client (CR 14) for the writes that change a client, its login or the set
+        # of its accounts: rename_client, open_account, close_client and anonymise_client
+        # (CR 15). Always taken *before* any account lock and never while holding one, so it
+        # can't close a cycle with a transfer. A registry of its own: client and account IDs
+        # never share a lock by accident.
         self._client_locks: Final[defaultdict[UUID, asyncio.Lock]] = defaultdict(asyncio.Lock)
 
     async def create_client(
@@ -238,7 +243,8 @@ class Bank:
             client = await uow.clients.get(client_id)  # a private copy
             client.rename(new_name)  # may raise: nothing is staged yet, so nothing is logged
             await uow.clients.update(client)
-            # No names in details: the log is append-only and CR 15 must be able to forget them.
+            # No names in details: the log is strictly append-only, so a hard close (CR 15)
+            # could never erase them from it.
             await self._audit(
                 uow,
                 AuditAction.CLIENT_RENAMED,
@@ -759,6 +765,51 @@ class Bank:
                 target_id=client_id,
                 performed_by=performed_by,
                 details={"user_id": str(user.id)},  # the disabled login's ID, never its username
+            )
+        return client
+
+    async def anonymise_client(self, client_id: UUID, *, performed_by: UUID) -> Client:
+        """Hard close: erase a closed client's personal data, for good; return the client.
+
+        The name becomes ANONYMISED_CLIENT_NAME and the status ANONYMISED, the login is
+        deleted (its username becomes free), and the client's name snapshots in the ledger
+        are redacted. Every ledger entry stays, with its IDs, amounts and balances. All of
+        it, and a CLIENT_ANONYMISED audit entry, is stored in one unit of work.
+
+        Holds the client's lock only: every write to a client or its login holds that lock,
+        and a closed client's balances and ledger entries can no longer change, so no account
+        lock is needed.
+
+        Raises:
+            TypeError: If client_id or performed_by is not a UUID.
+            ValueError: If the clock does not return a UTC datetime (nothing is stored).
+            ClientNotFoundError: If no client has this ID.
+            ClientAnonymisedError: If the client is already anonymised.
+            ClientNotClosedError: If the client is not closed.
+            RuntimeError: If the closed client has no login: a broken invariant.
+        """
+        _require_uuid(client_id, "client_id")
+        _require_uuid(performed_by, "performed_by")
+        await self._require_client_exists(client_id)  # before the lock: no lock for unknown IDs
+        async with self._client_lock_for(client_id), self._new_uow() as uow:
+            client = await uow.clients.get(client_id)
+            client.anonymise()  # may raise: nothing is staged yet, so nothing is logged
+            user = await uow.users.get_by_client(client_id)
+            if user is None:
+                # create_client stores a client with its login, and only this method deletes
+                # one, in the same unit that sets ANONYMISED: a bug, never a 401.
+                raise RuntimeError(f"Client {client_id} has no login")
+            await uow.users.delete(user.id)
+            # client.name rather than the constant: one source, so the client and its ledger
+            # can't disagree.
+            await uow.transactions.redact_client_name(client_id, placeholder=client.name)
+            await uow.clients.update(client)
+            await self._audit(
+                uow,
+                AuditAction.CLIENT_ANONYMISED,
+                target_id=client_id,
+                performed_by=performed_by,
+                details={"user_id": str(user.id)},  # the deleted login's ID, never its username
             )
         return client
 

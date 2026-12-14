@@ -272,6 +272,30 @@ class AuditEntry:
 - Python 3.15 adds a built-in `frozendict` ([PEP 814](https://peps.python.org/pep-0814/)), which
   fits better; this project supports 3.12, so it uses the proxy.
 
+**Changing a frozen record: `dataclasses.replace`.** A frozen object is never changed; you build
+a new one that differs in one field. A hard close (CR 15) redacts the client's name on every
+ledger entry, and keeps everything else, in
+[`InMemoryTransactionRepository.redact_client_name`](../../src/banking/in_memory/transaction_repository.py):
+
+```python
+# DON'T: copy every field by hand. Forget one (or the id) and the "same" entry silently changes.
+Transaction(account_id=entry.account_id, client_id=entry.client_id, client_name=placeholder, ...)
+
+# DO: every field of the old entry, except the ones named
+redacted = dataclasses.replace(entry, client_name=placeholder)
+```
+
+- It is Python's built-in "wither" (Java: `withClientName(...)` on a record, or Lombok's
+  `toBuilder()`): no builder or copy constructor to write or keep in step with the fields.
+- **It copies the `id` too.** `id` is an ordinary field with a `default_factory`, and `replace`
+  passes every existing value to the constructor, so the factory doesn't run and no new UUID is
+  drawn. Building a `Transaction(...)` by hand without `id=` would; a test compares each entry
+  with `dataclasses.replace(before, client_name=...)` to catch that.
+- **It runs `__init__` and `__post_init__` again,** so the new object passes the same checks
+  (here: the timestamp must be UTC). A field with `init=False` can't be passed to it.
+- Python 3.13 adds `copy.replace()`, the same for any class that supports it; this project
+  supports 3.12, so it uses `dataclasses.replace`.
+
 ### `__repr__` vs `__str__`
 
 - `__repr__`: for developers, unambiguous, ideally looks like code that recreates the object:

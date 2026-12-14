@@ -381,6 +381,14 @@ def test_open_account_for_closed_client_raises_client_closed(client: Client) -> 
         Account.open(client, Currency.USD, ZERO_USD, performed_by=TEST_USER_ID)
 
 
+def test_open_account_for_anonymised_client_raises_client_closed(client: Client) -> None:
+    client.close()
+    client.anonymise()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {client.id} is closed")):
+        Account.open(client, Currency.USD, ZERO_USD, performed_by=TEST_USER_ID)
+
+
 def test_open_account_for_closed_client_checks_the_status_before_the_amount(
     client: Client,
 ) -> None:
