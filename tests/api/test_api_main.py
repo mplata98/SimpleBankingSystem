@@ -40,10 +40,12 @@ def test_api_routes_are_exactly_the_documented_endpoints(app: FastAPI) -> None:
         ("GET", "/api/v1/clients/{client_id}"),
         ("PATCH", "/api/v1/clients/{client_id}"),
         ("POST", "/api/v1/clients/{client_id}/accounts"),
+        ("POST", "/api/v1/clients/{client_id}/close"),
         ("GET", "/api/v1/accounts/{account_id}"),
         ("POST", "/api/v1/accounts/{account_id}/deposits"),
         ("POST", "/api/v1/accounts/{account_id}/withdrawals"),
         ("GET", "/api/v1/accounts/{account_id}/statement"),
+        ("POST", "/api/v1/accounts/{account_id}/close"),
         ("POST", "/api/v1/transfers"),
         ("GET", "/api/v1/admin/balances"),
         ("GET", "/api/v1/admin/audit-log"),
@@ -142,6 +144,8 @@ ADMIN_ROUTES = pytest.mark.parametrize(
         ("GET", f"/api/v1/clients/{UNKNOWN_ID}", None),
         ("PATCH", f"/api/v1/clients/{UNKNOWN_ID}", {"name": "Ben Jones"}),
         ("POST", f"/api/v1/clients/{UNKNOWN_ID}/accounts", {"currency": "USD"}),
+        ("POST", f"/api/v1/clients/{UNKNOWN_ID}/close", None),
+        ("POST", f"/api/v1/accounts/{UNKNOWN_ID}/close", None),
         ("GET", "/api/v1/admin/balances", None),
         ("GET", "/api/v1/admin/audit-log", None),
     ],
@@ -151,6 +155,8 @@ ADMIN_ROUTES = pytest.mark.parametrize(
         "get-client",
         "rename-client",
         "open-account",
+        "close-client",
+        "close-account",
         "balances-report",
         "audit-log",
     ],
@@ -172,8 +178,10 @@ async def test_admin_endpoint_called_by_customer_returns_403_forbidden(
     [
         ("POST", "/api/v1/clients", {"nmae": 42}),
         ("GET", "/api/v1/admin/audit-log?limit=0", None),
+        # The /accounts router is open to customers; the close route checks the role itself.
+        ("POST", "/api/v1/accounts/not-a-uuid/close", None),
     ],
-    ids=["create-client-body", "audit-log-query"],
+    ids=["create-client-body", "audit-log-query", "close-account-path"],
 )
 async def test_admin_endpoint_called_by_customer_with_invalid_input_returns_403_not_422(
     customer_api: httpx.AsyncClient, method: str, path: str, body: dict[str, int] | None

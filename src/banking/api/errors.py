@@ -16,11 +16,14 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from banking.api.schemas.problems import ErrorCode, FieldError, Problem
+from banking.api.security import INVALID_CREDENTIALS
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -86,6 +89,8 @@ PROBLEM_TYPES: Final[Mapping[ErrorCode, ProblemType]] = {
     ),
     ErrorCode.IDEMPOTENCY_KEY_IN_USE: ProblemType(HTTPStatus.CONFLICT, "Idempotency key in use"),
     ErrorCode.TRANSACTION_NOT_FOUND: ProblemType(HTTPStatus.NOT_FOUND, "Transaction not found"),
+    ErrorCode.ACCOUNT_NOT_EMPTY: ProblemType(HTTPStatus.CONFLICT, "Account not empty"),
+    ErrorCode.CLIENT_CLOSED: ProblemType(HTTPStatus.CONFLICT, "Client closed"),
 }
 """Codes whose status and title we choose.
 
@@ -128,8 +133,17 @@ DOMAIN_ERROR_CODES: Final[Mapping[type[BankingError], ErrorCode]] = {
     IdempotencyKeyInUseError: ErrorCode.IDEMPOTENCY_KEY_IN_USE,
     # No request reaches it today: a record and its transaction are committed together.
     TransactionNotFoundError: ErrorCode.TRANSACTION_NOT_FOUND,
+    AccountNotEmptyError: ErrorCode.ACCOUNT_NOT_EMPTY,
+    ClientClosedError: ErrorCode.CLIENT_CLOSED,
 }
 """The code of each domain exception (exact class; a test checks that every subclass is here)."""
+
+DOMAIN_ERROR_DETAILS: Final[Mapping[type[BankingError], str]] = {
+    # UserNotFoundError's message can hold a user ID. get_current_user and authenticate catch
+    # it, so no request reaches this today; if one ever does, its 401 reads like any other.
+    UserNotFoundError: INVALID_CREDENTIALS,
+}
+"""A fixed detail for the few exceptions whose message must not reach a client."""
 
 PROBLEM_HEADERS: Final[Mapping[ErrorCode, Mapping[str, str]]] = {
     # RFC 6750 §3: a 401 from a resource protected by bearer tokens names the scheme.
@@ -152,8 +166,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(BankingError)
     async def handle_banking_error(request: Request, exc: BankingError) -> ProblemResponse:
         # The domain's messages hold no personal data (only IDs and amounts), so they are the
-        # detail. An unmapped subclass raises KeyError here, which becomes a 500.
-        return _known_problem(DOMAIN_ERROR_CODES[type(exc)], str(exc))
+        # detail, except for the few with a fixed one. An unmapped subclass raises KeyError
+        # here, which becomes a 500.
+        detail = DOMAIN_ERROR_DETAILS.get(type(exc), str(exc))
+        return _known_problem(DOMAIN_ERROR_CODES[type(exc)], detail)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(

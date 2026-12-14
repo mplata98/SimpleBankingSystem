@@ -246,8 +246,12 @@ removed (removing one that a waiting task still holds would be a bug), so a lock
 ID an HTTP caller sends would grow memory without limit. `Bank` therefore checks that the account
 exists, and that the caller may operate it, in its own short unit of work, *before* it takes the
 lock (`_require_accessible` in [`bank.py`](../../src/banking/bank.py)). That check-then-act is
-safe only because accounts are never deleted and their owner never changes: neither fact can
-turn false before the lock is held.
+safe because accounts are never deleted and their owner never changes: neither fact can turn
+false before the lock is held. One fact it checks *can* change since CR 14, the user's
+`is_active`; it stays safe because the only deactivation, closing a client, closes all of that
+client's accounts under their locks in the same commit, so an operation that passed the check
+then fails inside the lock with `AccountClosedError`. A check before a lock is only as good as
+the reasoning about what can change in between; write that reasoning down next to it.
 
 **DON'T** re-acquire a lock you already hold. `asyncio.Lock` is **not reentrant** (unlike Java's
 `ReentrantLock` or `synchronized`): a task that holds an account's lock and calls another method
@@ -374,6 +378,57 @@ def _claim(self, request: _KeyedRequest | None) -> Iterator[None]:
 - **Why a set, not a per-key `asyncio.Lock` registry.** Every request brings a new key, so a
   lock registry would grow forever (the locks can't be removed safely, see above). The set
   holds only the requests running right now.
+
+**A second kind of lock: one per client (CR 14).** Closing a client pays out and closes all of
+its accounts. Three writers now race on one *client*: `rename_client` (it writes back the whole
+client it read, so a rename racing a close would write `status=ACTIVE` back), `open_account` (an
+account opened during the close would stay open under a closed client) and `close_client`
+itself (its list of accounts must not grow between reading it and locking every account in
+it). The account locks can't help: they protect a balance, and a new account has no lock to
+wait on yet. So `Bank` keeps a second registry, `self._client_locks`, and all three writers
+take the client's lock, each after an existence check, enclosing the commit.
+
+Two kinds of lock need one rule between them, or they can deadlock. **The global order: a
+client's lock first, then account locks in sorted ID order; never a client lock while holding
+an account lock.** Money operations take only account locks, so a task waiting for a client
+lock never holds an account lock, and no cycle can form. Write the rule where the next
+developer will look: here, in `Bank.__init__`'s comment and in `architecture.md`.
+
+**A variable number of locks: `AsyncExitStack`.** `Bank.transfer` lists its two locks in one
+`async with (...)`. A client has 0 to n accounts, so `close_client` can't list them in the
+source. `contextlib.AsyncExitStack` is the standard tool:
+
+```python
+async with AsyncExitStack() as stack:
+    # A bare await: Lock.__aenter__ returns None, and assigning it fails mypy --strict.
+    await stack.enter_async_context(self._client_lock_for(client_id))
+    account_ids = await self._account_ids_of(client_id)  # under the client lock: final
+    for account_id in sorted(account_ids):               # the global order
+        await stack.enter_async_context(self._lock_for(account_id))
+    uow = await stack.enter_async_context(self._new_uow())  # last: commits before any unlock
+    ...
+# leaving the block exits everything entered, in reverse: commit, account locks, client lock
+```
+
+`enter_async_context()` enters one manager and registers its exit the moment the enter
+succeeds. Leaving the `async with stack` block exits them all in reverse order, exactly like
+nested `async with` blocks, also when an exception or a cancellation interrupts it halfway: a
+half-entered stack unwinds exactly what was entered. In Java you would keep a
+`Deque<AutoCloseable>` and close it by hand in a `finally` loop; `ExitStack` (and its async
+twin) is that pattern built in. Entering the unit of work *last* keeps the rule that every lock
+encloses the commit.
+
+**Adding a lock can quietly turn a race test sequential.** Before CR 14, a test renamed *one*
+client ten times at once through `racing_bank`, to catch a lost audit append. With the client
+lock, those ten renames run one after another, so the test could no longer fail, whatever the
+code does. It now renames ten *different* clients. Whenever you add a lock, re-read every test
+that used the now-locked method to create concurrency, and check (with a mutation) that it can
+still fail.
+
+**Why the race tests are deterministic.** `asyncio` runs ready tasks in FIFO order, and
+`asyncio.Lock` is fair (FIFO, as described above), so with `racing_bank`'s one yield before
+each commit the interleaving is the same on every run. That is why a race test may assert an
+exact outcome (`[Client, ClientClosedError]`) with no branches.
 
 ---
 

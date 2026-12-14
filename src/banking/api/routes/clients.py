@@ -1,4 +1,4 @@
-"""Routes under /clients: create, list, get and rename clients, and open their accounts.
+"""Routes under /clients: create, list, get, rename and close clients, and open accounts.
 
 For admins only: the router's dependency checks the role for every route, including routes
 added later, so no route can forget it.
@@ -69,7 +69,10 @@ async def get_client(client_id: UUID, bank: BankDep) -> ClientOut:
 @router.patch(
     "/{client_id}",
     responses=problem_responses(
-        ErrorCode.CLIENT_NOT_FOUND, ErrorCode.INVALID_CLIENT_NAME, ErrorCode.VALIDATION_ERROR
+        ErrorCode.CLIENT_NOT_FOUND,
+        ErrorCode.CLIENT_CLOSED,
+        ErrorCode.INVALID_CLIENT_NAME,
+        ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def rename_client(
@@ -85,7 +88,10 @@ async def rename_client(
     "/{client_id}/accounts",
     status_code=status.HTTP_201_CREATED,
     responses=problem_responses(
-        ErrorCode.CLIENT_NOT_FOUND, ErrorCode.INVALID_AMOUNT, ErrorCode.VALIDATION_ERROR
+        ErrorCode.CLIENT_NOT_FOUND,
+        ErrorCode.CLIENT_CLOSED,
+        ErrorCode.INVALID_AMOUNT,
+        ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def open_account(
@@ -101,3 +107,16 @@ async def open_account(
         client_id, body.currency, initial_balance, performed_by=admin.id
     )
     return AccountOut.from_domain(account)
+
+
+@router.post(
+    "/{client_id}/close",
+    responses=problem_responses(
+        ErrorCode.CLIENT_NOT_FOUND, ErrorCode.CLIENT_CLOSED, ErrorCode.VALIDATION_ERROR
+    ),
+)
+async def close_client(client_id: UUID, bank: BankDep, admin: AdminDep) -> ClientOut:
+    """Close the client: pay out and close every account, and disable its login."""
+    # 200 with the closed client, not 204: the new status is worth showing. The payouts are in
+    # each account's statement.
+    return ClientOut.from_domain(await bank.close_client(client_id, performed_by=admin.id))

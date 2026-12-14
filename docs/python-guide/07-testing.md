@@ -251,12 +251,31 @@ same call as `account.deposit(money, ...)`.
     "operation", [Account.deposit, Account.withdraw], ids=["deposit", "withdraw"]
 )
 def test_operation_on_closed_account_raises_account_closed(
-    account: Account, client: Client, operation: Callable[..., Transaction]
+    client: Client, operation: Callable[..., Transaction]
 ) -> None:
-    account.status = AccountStatus.CLOSED
+    closed = Account(client.id, Currency.USD)
+    closed.close()  # only an empty account can be closed
 
     with pytest.raises(AccountClosedError):
-        operation(account, usd("10.00"), client=client, performed_by=TEST_USER_ID)
+        operation(closed, usd("10.00"), client=client, performed_by=TEST_USER_ID)
+```
+
+**Parametrize the arrangement, not a flag.** Some tests need the same check for an active and
+an inactive user. A parameter `active: bool` would need `if not active: user.deactivate()`, and
+no `if` belongs in a test. Pass the arranging *function* instead: `keep_active` (in
+`tests/helpers.py`, it does nothing) or the unbound `User.deactivate`, which is a plain function
+of its instance, so both fit `Callable[[User], None]` (`test_can_operate` in
+[`tests/test_user.py`](../../tests/test_user.py)):
+
+```python
+@pytest.mark.parametrize(
+    ("role", "owns_account", "arrange", "expected"),
+    [(Role.ADMIN, False, keep_active, True), ..., (Role.CUSTOMER, True, User.deactivate, False)],
+)
+def test_can_operate(..., arrange: Callable[[User], None], expected: bool) -> None:
+    user = User(...)
+    arrange(user)
+    assert user.can_operate(account) is expected
 ```
 
 **DO** parametrize when several inputs should produce the same kind of outcome.

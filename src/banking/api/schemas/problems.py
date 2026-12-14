@@ -37,6 +37,9 @@ class ErrorCode(StrEnum):
     IDEMPOTENCY_KEY_REUSED = "idempotency_key_reused"
     IDEMPOTENCY_KEY_IN_USE = "idempotency_key_in_use"
     TRANSACTION_NOT_FOUND = "transaction_not_found"
+    # Closing accounts and clients (CR 14).
+    ACCOUNT_NOT_EMPTY = "account_not_empty"
+    CLIENT_CLOSED = "client_closed"
 
 
 class FieldError(BaseModel):

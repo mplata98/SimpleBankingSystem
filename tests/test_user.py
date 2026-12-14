@@ -1,6 +1,7 @@
 """Tests for banking.user: the User login, its username rules and its access rule."""
 
 import re
+from collections.abc import Callable
 from typing import Final
 
 import pytest
@@ -10,6 +11,7 @@ from banking.client import Client
 from banking.exceptions import InvalidUsernameError
 from banking.money import Currency
 from banking.user import MAX_USERNAME_LENGTH, PasswordHash, Role, User, normalize_username
+from helpers import keep_active
 
 # User knows no cryptography: any non-empty str is a hash to it. The tests that log in use the
 # real TEST_PASSWORD_HASH from helpers; here a readable placeholder is enough.
@@ -188,14 +190,16 @@ def test_user_str_shows_username_and_role(client: Client) -> None:
     assert HASH not in str(user)
 
 
+# `arrange` is keep_active or the unbound User.deactivate: on the class, a method is a plain
+# function of its instance, so it fits Callable[[User], None].
 @pytest.mark.parametrize(
-    ("role", "owns_account", "is_active", "expected"),
+    ("role", "owns_account", "arrange", "expected"),
     [
-        (Role.ADMIN, False, True, True),
-        (Role.CUSTOMER, True, True, True),
-        (Role.CUSTOMER, False, True, False),
-        (Role.ADMIN, False, False, False),
-        (Role.CUSTOMER, True, False, False),
+        (Role.ADMIN, False, keep_active, True),
+        (Role.CUSTOMER, True, keep_active, True),
+        (Role.CUSTOMER, False, keep_active, False),
+        (Role.ADMIN, False, User.deactivate, False),
+        (Role.CUSTOMER, True, User.deactivate, False),
     ],
     ids=[
         "admin-any-account",
@@ -206,16 +210,46 @@ def test_user_str_shows_username_and_role(client: Client) -> None:
     ],
 )
 def test_can_operate(
-    client: Client, role: Role, owns_account: bool, is_active: bool, expected: bool
+    client: Client,
+    role: Role,
+    owns_account: bool,
+    arrange: Callable[[User], None],
+    expected: bool,
 ) -> None:
     other = Client("Ben Jones")
     account = Account(client.id if owns_account else other.id, Currency.USD)
     # An admin has no client; a customer is always Ann (client), so ownership varies by account.
     client_id = client.id if role is Role.CUSTOMER else None
     user = User(username="someone", password_hash=HASH, role=role, client_id=client_id)
-    user.is_active = is_active
+    arrange(user)
 
     assert user.can_operate(account) is expected
+
+
+def test_deactivate_makes_user_inactive(client: Client) -> None:
+    user = customer_of(client)
+
+    user.deactivate()
+
+    assert user.is_active is False
+
+
+def test_deactivate_twice_keeps_user_inactive(client: Client) -> None:
+    user = customer_of(client)
+    user.deactivate()
+
+    user.deactivate()  # idempotent on purpose: there is no "deactivate a login" request to reject
+
+    assert user.is_active is False
+
+
+def test_user_is_active_is_read_only(client: Client) -> None:
+    user = customer_of(client)
+
+    with pytest.raises(AttributeError):
+        user.is_active = False  # type: ignore[misc]  # read-only on purpose: the test proves it
+
+    assert user.is_active is True
 
 
 def test_users_are_equal_only_to_themselves(client: Client) -> None:

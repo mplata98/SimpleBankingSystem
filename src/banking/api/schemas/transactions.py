@@ -25,7 +25,7 @@ class TransactionOut(BaseModel):
     timestamp: datetime
     # No defaults: from_domain must pass them, and they are still null in JSON when unset.
     transfer_id: UUID | None  # set on both entries of a transfer
-    title: str | None  # a transfer's title
+    title: str | None  # a transfer's title, or a closing payout's note
 
     @classmethod
     def from_domain(cls, transaction: Transaction) -> Self:

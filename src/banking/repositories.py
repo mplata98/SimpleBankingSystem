@@ -132,10 +132,7 @@ class TransactionRepository(Protocol):
 
 
 class UserRepository(Protocol):
-    """Stores user logins. Implementations hand out copies.
-
-    There is no update() yet: nothing changes a stored user until CR 14 disables logins.
-    """
+    """Stores user logins. Implementations hand out copies: change one, then call update()."""
 
     async def add(self, user: User) -> None:
         """Stage a new user.
@@ -160,6 +157,23 @@ class UserRepository(Protocol):
 
         Raises:
             UserNotFoundError: If no user has this username.
+        """
+        ...
+
+    async def update(self, user: User) -> None:
+        """Stage the user's new state (replaces the stored one).
+
+        Raises:
+            TypeError: If user is not a User.
+            UserNotFoundError: If no user has this ID.
+        """
+        ...
+
+    async def get_by_client(self, client_id: UUID) -> User | None:
+        """Return a copy of the client's customer login, or None if the client has none.
+
+        None rather than an error, like IdempotencyRepository.get: from CR 15 an anonymised
+        client has no login, which is normal. (And UserNotFoundError means 401 at the API.)
         """
         ...
 

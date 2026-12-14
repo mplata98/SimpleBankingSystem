@@ -76,9 +76,12 @@ carries the header `WWW-Authenticate: Bearer`. The `detail` says which case it w
 | `detail` | When |
 | --- | --- |
 | `Not authenticated` | No `Authorization: Bearer` header. |
-| `Could not validate credentials` | A malformed token, a wrong signature, a missing claim, or a user that doesn't exist or is no longer active. |
+| `Could not validate credentials` | A malformed token, a wrong signature, a missing claim, or a user that doesn't exist or is no longer active (for example the login of a closed client, from the very next request). |
 | `Token has expired` | The token is older than its lifetime (30 minutes by default). Log in again. |
-| `Incorrect username or password` | A failed login: an unknown username, a wrong password or an inactive user all give this same answer, so the API never reveals which usernames exist. |
+| `Incorrect username or password` | A failed login: an unknown username, a wrong password or an inactive user (such as a closed client's login) all give this same answer, so the API never reveals which usernames exist, or which clients are closed. |
+
+The detail is always one of these four texts, never an internal ID: should a lookup of an unknown
+user ever escape the login and token checks, its answer is `Could not validate credentials` too.
 
 - **Returned by:** every endpoint except `POST /api/v1/auth/token` (missing or bad token), and
   `POST /api/v1/auth/token` itself (wrong credentials).
@@ -91,11 +94,13 @@ carries the header `WWW-Authenticate: Bearer`. The `detail` says which case it w
 ### `forbidden`
 
 The endpoint is for admins, and you are logged in as a customer. Customers may use `/me`,
-`/accounts/...` (their own accounts) and `/transfers` (from their own accounts).
+`/accounts/...` (their own accounts, except closing one) and `/transfers` (from their own
+accounts).
 
 - **Returned by:** `POST /api/v1/clients`, `GET /api/v1/clients`,
   `GET /api/v1/clients/{client_id}`, `PATCH /api/v1/clients/{client_id}`,
-  `POST /api/v1/clients/{client_id}/accounts`, `GET /api/v1/admin/balances`,
+  `POST /api/v1/clients/{client_id}/accounts`, `POST /api/v1/clients/{client_id}/close`,
+  `POST /api/v1/accounts/{account_id}/close`, `GET /api/v1/admin/balances`,
   `GET /api/v1/admin/audit-log`.
 - **Example `detail`:** `This action requires the ADMIN role`
 
@@ -117,7 +122,7 @@ that doesn't exist. Every API URL starts with `/api/v1`; the docs are at `/docs`
 The URL is right, but no client has that ID.
 
 - **Returned by:** `GET /api/v1/clients/{client_id}`, `PATCH /api/v1/clients/{client_id}`,
-  `POST /api/v1/clients/{client_id}/accounts`.
+  `POST /api/v1/clients/{client_id}/accounts`, `POST /api/v1/clients/{client_id}/close`.
 - **Example `detail`:** `Client 3f2b8c4e-0d7a-4c1e-9b5a-2e6f1a7d9c30 not found`
 
 ### `account_not_found`
@@ -128,8 +133,8 @@ admin may use any account.
 
 - **Returned by:** `GET /api/v1/accounts/{account_id}`,
   `POST /api/v1/accounts/{account_id}/deposits`, `POST /api/v1/accounts/{account_id}/withdrawals`,
-  `GET /api/v1/accounts/{account_id}/statement`, `POST /api/v1/transfers` (the sender or the
-  receiver; the sender is checked first).
+  `GET /api/v1/accounts/{account_id}/statement`, `POST /api/v1/accounts/{account_id}/close`,
+  `POST /api/v1/transfers` (the sender or the receiver; the sender is checked first).
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f not found`
 
 ### `transaction_not_found`
@@ -171,11 +176,17 @@ exactly zero, never below.
 
 ### `account_closed`
 
-The operation needs an open account, and this one is closed.
+The operation needs an open account, and this one is closed. Closing an account that is
+already closed gets this code too: "already closed" is the same state. A closed account stays
+readable (the account, its statement, the balances report), but no money moves on it any more.
+
+A retry with the same `Idempotency-Key` of a deposit, withdrawal or transfer that succeeded
+*before* the account was closed still returns the original response, because that request did
+succeed; any new request gets this code.
 
 - **Returned by:** `POST /api/v1/accounts/{account_id}/deposits`,
   `POST /api/v1/accounts/{account_id}/withdrawals`, `POST /api/v1/transfers` (the sender or the
-  receiver). Accounts can be closed from CR 14.
+  receiver), `POST /api/v1/accounts/{account_id}/close` (already closed).
 - **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f is closed`
 
 A transfer's receiver may be another client's account. That this receiver exists, is closed or
@@ -184,12 +195,31 @@ sender couldn't tell why the transfer failed. It is only told to someone who alr
 account's random ID. The sender's own account, statements and account reads never reveal
 anything about another client's account.
 
+### `account_not_empty`
+
+Only an account whose balance is exactly zero can be closed on its own. Withdraw or transfer the
+money first, or close the whole client (`POST /api/v1/clients/{client_id}/close`), which pays
+every balance out and then closes the accounts.
+
+- **Returned by:** `POST /api/v1/accounts/{account_id}/close`.
+- **Example `detail`:** `Account 9a1c5e2f-6b3d-4f8a-8c7e-1d2b3a4c5e6f still holds 12.50 USD; only an empty account can be closed`
+
+### `client_closed`
+
+The client is closed, and closed clients are frozen: they can't be closed again, renamed, or get
+a new account. A closed client and its accounts stay readable.
+
+- **Returned by:** `POST /api/v1/clients/{client_id}/close` (already closed),
+  `PATCH /api/v1/clients/{client_id}`, `POST /api/v1/clients/{client_id}/accounts`.
+- **Example `detail`:** `Client 3f2b8c4e-0d7a-4c1e-9b5a-2e6f1a7d9c30 is closed`
+
 ### `username_taken`
 
 Another user already has this username. Usernames are compared without regard to case, so
 `Ann.Smith` and `ann.smith` are the same. The username is not repeated in the message.
 
 - **Returned by:** `POST /api/v1/clients` (nothing is stored: neither the client nor its login).
+  A closed client's username stays taken: its login is disabled, not deleted.
 - **Example `detail`:** `Username is already taken`
 
 ### `idempotency_key_in_use`

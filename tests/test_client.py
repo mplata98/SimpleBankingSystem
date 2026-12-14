@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 
 from banking.client import Client, ClientStatus
-from banking.exceptions import InvalidClientNameError
+from banking.exceptions import ClientClosedError, InvalidClientNameError
 
 # ---------- ClientStatus ----------
 
@@ -156,6 +156,52 @@ def test_name_cannot_be_assigned_directly() -> None:
 
     with pytest.raises(AttributeError):
         client.name = "Bob"  # type: ignore[misc]  # read-only property: writes go through rename()
+
+
+# ---------- Close ----------
+
+
+def test_close_active_client_marks_it_closed() -> None:
+    client = Client("Ann Smith")
+
+    client.close()
+
+    assert client.status is ClientStatus.CLOSED
+
+
+def test_close_closed_client_raises_client_closed() -> None:
+    client = Client("Ann Smith")
+    client.close()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {client.id} is closed")):
+        client.close()
+
+
+def test_rename_closed_client_raises_client_closed_and_keeps_name() -> None:
+    client = Client("Ann Smith")
+    client.close()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {client.id} is closed")):
+        client.rename("Ann Jones")
+
+    assert client.name == "Ann Smith"
+
+
+def test_client_status_is_read_only() -> None:
+    client = Client("Ann Smith")
+
+    with pytest.raises(AttributeError):
+        client.status = ClientStatus.CLOSED  # type: ignore[misc]  # read-only on purpose: the test proves it
+
+    assert client.status is ClientStatus.ACTIVE
+
+
+def test_rename_closed_client_checks_the_status_before_the_name() -> None:
+    client = Client("Ann Smith")
+    client.close()
+
+    with pytest.raises(ClientClosedError):
+        client.rename("")
 
 
 # ---------- repr and str ----------

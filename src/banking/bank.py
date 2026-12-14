@@ -3,14 +3,14 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, Protocol, override
 from uuid import UUID
 
-from banking.account import Account
+from banking.account import Account, AccountStatus
 from banking.audit import (
     AUDIT_LOG_DEFAULT_LIMIT,
     AUDIT_LOG_MAX_LIMIT,
@@ -96,13 +96,22 @@ class Bank:
     Authorization (CR 11) is split. The account methods take the acting user (``actor``) and
     check that they may operate the account: an admin any account, a customer only their own.
     "Not yours" raises the same AccountNotFoundError as an unknown ID. The admin methods
-    (create_client, rename_client, open_account, list_clients, get_client, balances_report,
-    audit_log) check no role: the API guards their endpoints with the admin role.
+    (create_client, rename_client, open_account, close_account, close_client, list_clients,
+    get_client, balances_report, audit_log) check no role: the API guards their endpoints with
+    the admin role.
 
-    Audit log (CR 13): create_client, rename_client and open_account take performed_by, the
-    admin's user ID, and stage an AuditEntry in the action's own unit of work, so the action
-    and its entry are stored together or not at all. Money operations are not audited: the
-    ledger records them with performed_by. audit_log() reads the log, newest first.
+    Audit log (CR 13): create_client, rename_client, open_account, close_account and
+    close_client take performed_by, the admin's user ID, and stage their AuditEntry(s) in the
+    action's own unit of work, so the action and its entries are stored together or not at all.
+    Money operations are not audited: the ledger records them with performed_by. audit_log()
+    reads the log, newest first.
+
+    Closing (CR 14): close_account closes an empty account; close_client pays out and closes
+    every account of a client, closes the client and disables its login, all in one unit of
+    work. Nothing is deleted: closed clients and accounts stay readable. Client writes
+    (rename_client, open_account, close_client) hold a per-client lock. The lock order is
+    always a client's lock first, then account locks in sorted ID order; a client lock is never
+    taken while holding an account lock.
 
     Idempotency (CR 12): deposit, withdraw and transfer take an optional idempotency_key. A
     keyed operation claims (actor, key) before taking the account locks, and releases it after
@@ -129,6 +138,11 @@ class Bank:
         # try-lock here. Entries are removed when the operation ends, so the set never holds
         # more than the requests running right now.
         self._keys_in_flight: Final[set[tuple[UUID, str]]] = set()
+        # One lock per client (CR 14) for the writes that change a client or the set of its
+        # accounts: rename_client, open_account and close_client. Always taken *before* any
+        # account lock and never while holding one, so it can't close a cycle with a transfer.
+        # A registry of its own: client and account IDs never share a lock by accident.
+        self._client_locks: Final[defaultdict[UUID, asyncio.Lock]] = defaultdict(asyncio.Lock)
 
     async def create_client(
         self, name: str, *, username: str, password_hash: PasswordHash, performed_by: UUID
@@ -211,12 +225,16 @@ class Bank:
             TypeError: If client_id or performed_by is not a UUID, or new_name is not a str.
             ValueError: If the clock does not return a UTC datetime (the old name is kept).
             ClientNotFoundError: If no client has this ID.
+            ClientClosedError: If the client is closed (checked before the name).
             InvalidClientNameError: If new_name is empty after stripping or too long. The old
                 name is kept.
         """
         _require_uuid(client_id, "client_id")
         _require_uuid(performed_by, "performed_by")
-        async with self._new_uow() as uow:
+        await self._require_client_exists(client_id)  # before the lock: no lock for unknown IDs
+        # The client's lock encloses the commit: without it, a rename racing close_client would
+        # write back the whole client it read, status ACTIVE included.
+        async with self._client_lock_for(client_id), self._new_uow() as uow:
             client = await uow.clients.get(client_id)  # a private copy
             client.rename(new_name)  # may raise: nothing is staged yet, so nothing is logged
             await uow.clients.update(client)
@@ -276,14 +294,18 @@ class Bank:
                 or initial_balance is not Money.
             ValueError: If the clock does not return a UTC datetime.
             ClientNotFoundError: If no client has this ID.
+            ClientClosedError: If the client is closed.
             CurrencyMismatchError: If initial_balance is not in ``currency``.
             InvalidAmountError: If initial_balance is negative.
         """
         _require_uuid(client_id, "client_id")
         _require_uuid(performed_by, "performed_by")
+        await self._require_client_exists(client_id)  # before the lock: no lock for unknown IDs
         # One block for both writes: the account and its opening DEPOSIT are stored together or
-        # not at all, so the balance always equals the sum of the account's ledger entries.
-        async with self._new_uow() as uow:
+        # not at all, so the balance always equals the sum of the account's ledger entries. The
+        # client's lock encloses the commit: close_client holds it too, so no account can be
+        # opened for a client that is being closed.
+        async with self._client_lock_for(client_id), self._new_uow() as uow:
             client = await uow.clients.get(client_id)  # the owner, for the name snapshot
             account, opening = Account.open(
                 client, currency, initial_balance, performed_by=performed_by, clock=self._clock
@@ -625,6 +647,145 @@ class Bank:
             total = await uow.audit_log.count()
         return AuditLogPage(entries=tuple(entries), total=total, limit=limit, offset=offset)
 
+    async def close_account(self, account_id: UUID, *, performed_by: UUID) -> Account:
+        """Close an empty account and return it; its history stays readable.
+
+        Only a zero balance can be closed: an account with money is closed by closing its
+        client (close_client pays it out). The account's lock is held, so no deposit can land
+        between the balance check and the commit. performed_by is the admin; an ACCOUNT_CLOSED
+        audit entry records it, in the same unit of work.
+
+        Raises:
+            TypeError: If account_id or performed_by is not a UUID.
+            ValueError: If the clock does not return a UTC datetime (nothing is stored).
+            AccountNotFoundError: If no account has this ID.
+            AccountClosedError: If the account is already closed.
+            AccountNotEmptyError: If the balance is not zero.
+        """
+        _require_uuid(account_id, "account_id")
+        _require_uuid(performed_by, "performed_by")
+        await self._require_account_exists(account_id)  # before the lock: no lock for unknown IDs
+        # A read-check-write on the balance, like a withdrawal: the lock encloses the commit.
+        async with (
+            self._lock_for(account_id),
+            self._new_uow() as uow,
+        ):
+            account = await uow.accounts.get(account_id)
+            account.close()  # may raise: nothing is staged yet, so nothing is logged
+            await uow.accounts.update(account)
+            await self._audit(
+                uow,
+                AuditAction.ACCOUNT_CLOSED,
+                target_id=account.id,
+                performed_by=performed_by,
+                details={"client_id": str(account.client_id)},
+            )
+        return account
+
+    async def close_client(self, client_id: UUID, *, performed_by: UUID) -> Client:
+        """Close the client: pay out and close every account, disable its login; return it.
+
+        Each open account with money gets a CLOSING_PAYOUT ("paid out externally") that takes
+        it to zero; then every open account is closed, the client becomes CLOSED and its login
+        inactive. Accounts closed earlier are left as they are. Everything, including one
+        ACCOUNT_CLOSED audit entry per account closed and one CLIENT_CLOSED entry, is stored in
+        one unit of work: all of it, or nothing. History stays readable.
+
+        Holds the client's lock (no account can be opened meanwhile) and every account's lock,
+        in sorted ID order, so no deposit or transfer can slip in between a payout and the
+        commit. performed_by is the admin, recorded on the payouts and the audit entries.
+
+        Raises:
+            TypeError: If client_id or performed_by is not a UUID.
+            ValueError: If the clock does not return a UTC datetime (nothing is stored).
+            ClientNotFoundError: If no client has this ID.
+            ClientClosedError: If the client is already closed.
+            RuntimeError: If the client has no login: a broken invariant, not bad input.
+        """
+        _require_uuid(client_id, "client_id")
+        _require_uuid(performed_by, "performed_by")
+        await self._require_client_exists(client_id)  # before any lock: no lock for unknown IDs
+        # A variable number of locks, so no fixed `async with (a, b, uow)`: AsyncExitStack
+        # enters them one at a time and exits them in reverse order, exactly like nested
+        # `async with` blocks, also when an error or a cancellation interrupts it halfway.
+        # Entered: client lock, account locks (sorted), unit of work; so the unit of work
+        # commits first and every lock is released after the commit.
+        async with AsyncExitStack() as stack:
+            # A bare await: Lock.__aenter__ returns None, and assigning it fails mypy --strict.
+            await stack.enter_async_context(self._client_lock_for(client_id))
+            # Read under the client lock, never before it: open_account takes that lock too, so
+            # no account can be opened for this client from here on, and this list is final.
+            account_ids = await self._account_ids_of(client_id)
+            # The global order every multi-lock operation uses (Bank.transfer too): sorted IDs.
+            for account_id in sorted(account_ids):
+                await stack.enter_async_context(self._lock_for(account_id))
+            uow = await stack.enter_async_context(self._new_uow())  # UnitOfWork: keep it
+            client = await uow.clients.get(client_id)
+            # Before the login lookup, on purpose: a client closed or anonymised (CR 15, no
+            # login) must give ClientClosedError, not the RuntimeError below.
+            client.close()  # ClientClosedError: nothing is staged yet
+            user = await uow.users.get_by_client(client_id)
+            if user is None:
+                # create_client stores a client and its login in one unit of work, so this is a
+                # bug, not a request error: a 500, never the 401 that UserNotFoundError maps to.
+                raise RuntimeError(f"Client {client_id} has no login")
+            user.deactivate()
+            closed: list[Account] = []
+            for account_id in account_ids:  # opening order; only accounts whose lock we hold
+                account = await uow.accounts.get(account_id)
+                if account.status is AccountStatus.CLOSED:
+                    continue  # closed earlier by close_account: empty, and already logged
+                if account.balance.amount > 0:
+                    payout = account.pay_out(
+                        client=client, performed_by=performed_by, clock=self._clock
+                    )
+                    await uow.transactions.append(payout)
+                account.close()
+                await uow.accounts.update(account)
+                closed.append(account)
+            await uow.clients.update(client)
+            await uow.users.update(user)
+            for account in closed:  # one entry per account: details stay str -> str (CR 13)
+                await self._audit(
+                    uow,
+                    AuditAction.ACCOUNT_CLOSED,
+                    target_id=account.id,
+                    performed_by=performed_by,
+                    details={"client_id": str(client_id)},
+                )
+            await self._audit(
+                uow,
+                AuditAction.CLIENT_CLOSED,
+                target_id=client_id,
+                performed_by=performed_by,
+                details={"user_id": str(user.id)},  # the disabled login's ID, never its username
+            )
+        return client
+
+    async def _require_account_exists(self, account_id: UUID) -> None:
+        """Raise AccountNotFoundError for an unknown ID. Call before taking the account's lock.
+
+        Locks are never removed, and a defaultdict creates an entry on any [] read, so a lock
+        for an unknown ID would stay for good.
+        """
+        async with self._new_uow() as uow:  # read-only: nothing staged, the commit is a no-op
+            await uow.accounts.get(account_id)
+
+    async def _require_client_exists(self, client_id: UUID) -> None:
+        """Raise ClientNotFoundError for an unknown ID. Call before taking the client's lock."""
+        async with self._new_uow() as uow:  # read-only, like _require_account_exists
+            await uow.clients.get(client_id)
+
+    async def _account_ids_of(self, client_id: UUID) -> list[UUID]:
+        """The client's account IDs in opening order, read in a short unit of work of its own.
+
+        Safe to use after the unit of work ends, once the client's lock is held: no account
+        can be opened for the client meanwhile, accounts are never deleted, and an account's
+        client_id never changes.
+        """
+        async with self._new_uow() as uow:
+            return [account.id for account in await uow.accounts.list_by_client(client_id)]
+
     async def _require_accessible(
         self, actor: User, account_id: UUID, *, receiver_id: UUID | None = None
     ) -> None:
@@ -724,6 +885,10 @@ class Bank:
         so no other task can run in between.
         """
         return self._locks[account_id]
+
+    def _client_lock_for(self, client_id: UUID) -> asyncio.Lock:
+        """Return the client's lock, creating it on first use (no await: no race)."""
+        return self._client_locks[client_id]
 
     # No __str__: Bank has no user-facing text, so str() falls back to __repr__. The repr shows
     # the dependencies, not counts: counting would need an await, and __repr__ can't await.

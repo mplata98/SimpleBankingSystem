@@ -1,6 +1,7 @@
 """Tests for api/security.py: password hashing, access tokens and authenticate()."""
 
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -23,7 +24,7 @@ from banking.bank import Bank
 from banking.exceptions import AuthenticationError
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import PasswordHash, User
-from helpers import FIXED_TIME, TEST_PASSWORD, TEST_PASSWORD_HASH, TEST_SECRET_KEY
+from helpers import FIXED_TIME, TEST_PASSWORD, TEST_PASSWORD_HASH, TEST_SECRET_KEY, keep_active
 
 LIFETIME = timedelta(minutes=30)
 
@@ -177,12 +178,12 @@ async def test_authenticate_ignores_the_case_of_the_username(
 
 
 @pytest.mark.parametrize(
-    ("username", "password", "active"),
+    ("username", "password", "arrange"),
     [
-        ("ann.smith", "wrong-password-0000", True),
-        ("nobody", TEST_PASSWORD, True),
-        ("ann smith", TEST_PASSWORD, True),
-        ("ann.smith", TEST_PASSWORD, False),
+        ("ann.smith", "wrong-password-0000", keep_active),
+        ("nobody", TEST_PASSWORD, keep_active),
+        ("ann smith", TEST_PASSWORD, keep_active),
+        ("ann.smith", TEST_PASSWORD, User.deactivate),
     ],
     ids=["wrong-password", "unknown-user", "malformed-username", "inactive-user"],
 )
@@ -192,9 +193,9 @@ async def test_authenticate_rejects_wrong_password_unknown_user_and_inactive_use
     user: User,
     username: str,
     password: str,
-    active: bool,
+    arrange: Callable[[User], None],
 ) -> None:
-    user.is_active = active
+    arrange(user)
     await stored(new_uow, user)
 
     # One message for every case: the answer never tells which usernames exist.

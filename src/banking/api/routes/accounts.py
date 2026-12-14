@@ -1,7 +1,8 @@
-"""Routes under /accounts: get an account, deposit, withdraw and read its statement.
+"""Routes under /accounts: get an account, deposit, withdraw, read its statement, close it.
 
-Open to every logged-in user. Bank checks that the user may operate the account (an admin
-any, a customer only their own); "not yours" is the same 404 as "not found".
+Open to every logged-in user, except closing (admins only). Bank checks that the user may
+operate the account (an admin any, a customer only their own); "not yours" is the same 404 as
+"not found".
 """
 
 from typing import Annotated
@@ -9,7 +10,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, status
 
-from banking.api.dependencies import BankDep, CurrentUserDep
+from banking.api.dependencies import AdminDep, BankDep, CurrentUserDep
 from banking.api.errors import problem_responses
 from banking.api.idempotency import IdempotencyKeyHeader
 from banking.api.schemas.accounts import AccountOut
@@ -110,3 +111,21 @@ async def get_statement(
     # Query() makes FastAPI fill the model from the query string (?from=...&to=...).
     statement = await bank.statement(account_id, actor=user, start=period.start, end=period.end)
     return StatementOut.from_domain(statement)
+
+
+@router.post(
+    "/{account_id}/close",
+    responses=problem_responses(
+        ErrorCode.FORBIDDEN,
+        ErrorCode.ACCOUNT_NOT_FOUND,
+        ErrorCode.ACCOUNT_CLOSED,
+        ErrorCode.ACCOUNT_NOT_EMPTY,
+        ErrorCode.VALIDATION_ERROR,
+    ),
+)
+async def close_account(account_id: UUID, bank: BankDep, admin: AdminDep) -> AccountOut:
+    """Close an empty account (admins only); its history stays readable."""
+    # AdminDep on this one route: the /accounts router is open to customers, so the role is
+    # checked here. FastAPI resolves it before the path parameter, so a customer gets a 403.
+    account = await bank.close_account(account_id, performed_by=admin.id)
+    return AccountOut.from_domain(account)

@@ -12,7 +12,9 @@ from banking.account import Account, AccountStatus
 from banking.client import Client
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
     BankingError,
+    ClientClosedError,
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
@@ -21,6 +23,7 @@ from banking.exceptions import (
 )
 from banking.money import MAX_AMOUNT, Currency, Money
 from banking.transaction import (
+    CLOSING_PAYOUT_TITLE,
     MAX_TITLE_LENGTH,
     Clock,
     Transaction,
@@ -219,16 +222,15 @@ def test_operation_in_other_currency_raises_currency_mismatch(
 
 @OPERATIONS
 def test_operation_on_closed_account_raises_account_closed(
-    account: Account, client: Client, operation: Callable[..., Transaction]
+    client: Client, operation: Callable[..., Transaction]
 ) -> None:
-    account.status = AccountStatus.CLOSED
+    closed = Account(client.id, Currency.USD)
+    closed.close()  # only an empty account can be closed
 
-    with pytest.raises(AccountClosedError, match=re.escape(f"Account {account.id} is closed")):
-        operation(
-            account, usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock
-        )
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed.id} is closed")):
+        operation(closed, usd("10.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
 
-    assert account.balance == usd("100.00")
+    assert closed.balance == ZERO_USD
 
 
 @OPERATIONS
@@ -370,6 +372,150 @@ def test_open_with_non_client_raises_type_error(value: object) -> None:
 def test_open_with_plain_string_currency_raises_type_error(client: Client) -> None:
     with pytest.raises(TypeError, match=re.escape("Account currency must be a Currency")):
         Account.open(client, "USD", ZERO_USD, performed_by=TEST_USER_ID)  # type: ignore[arg-type]  # runtime guard
+
+
+def test_open_account_for_closed_client_raises_client_closed(client: Client) -> None:
+    client.close()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {client.id} is closed")):
+        Account.open(client, Currency.USD, ZERO_USD, performed_by=TEST_USER_ID)
+
+
+def test_open_account_for_closed_client_checks_the_status_before_the_amount(
+    client: Client,
+) -> None:
+    client.close()
+
+    # Types first, then state, then amounts: a closed client is reported, not the amount.
+    with pytest.raises(ClientClosedError):
+        Account.open(client, Currency.USD, usd("-1.00"), performed_by=TEST_USER_ID)
+
+
+# ---------- Close ----------
+
+
+def test_close_empty_account_marks_it_closed(client: Client) -> None:
+    account = Account(client.id, Currency.USD)
+
+    account.close()
+
+    assert account.status is AccountStatus.CLOSED
+
+
+def test_close_account_emptied_by_a_withdrawal_marks_it_closed(
+    account: Account, client: Client
+) -> None:
+    account.withdraw(usd("100.00"), client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+    account.close()  # 0.00 after arithmetic: Decimal compares by value, not by exponent
+
+    assert account.status is AccountStatus.CLOSED
+
+
+def test_close_account_with_money_raises_account_not_empty_and_stays_open(
+    account: Account,
+) -> None:
+    with pytest.raises(
+        AccountNotEmptyError,
+        match=re.escape(
+            f"Account {account.id} still holds 100.00 USD; only an empty account can be closed"
+        ),
+    ):
+        account.close()
+
+    assert account.status is AccountStatus.OPEN
+    assert account.balance == usd("100.00")
+
+
+def test_close_closed_account_raises_account_closed(client: Client) -> None:
+    account = Account(client.id, Currency.USD)
+    account.close()
+
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {account.id} is closed")):
+        account.close()
+
+
+def test_account_status_is_read_only(client: Client) -> None:
+    account = Account(client.id, Currency.USD)
+
+    with pytest.raises(AttributeError):
+        account.status = AccountStatus.CLOSED  # type: ignore[misc]  # read-only on purpose: the test proves it
+
+    assert account.status is AccountStatus.OPEN
+
+
+# ---------- Pay out (closing a client) ----------
+
+
+def test_pay_out_records_closing_payout_of_the_whole_balance(
+    account: Account, client: Client
+) -> None:
+    payout = account.pay_out(client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+    assert payout.type is TransactionType.CLOSING_PAYOUT
+    assert payout.account_id == account.id
+    assert payout.client_id == client.id
+    assert payout.client_name == "Ann Smith"
+    assert payout.amount == usd("100.00")
+    assert payout.balance_after == usd("0.00")
+    assert payout.title == CLOSING_PAYOUT_TITLE == "Paid out externally"
+    assert payout.performed_by == TEST_USER_ID
+    assert payout.timestamp == FIXED_TIME
+    assert payout.transfer_id is None
+
+
+def test_pay_out_empties_the_balance(account: Account, client: Client) -> None:
+    account.pay_out(client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+    assert account.balance == ZERO_USD
+    assert account.status is AccountStatus.OPEN  # paying out doesn't close: close() does
+
+
+def test_pay_out_entry_is_a_debit(account: Account, client: Client) -> None:
+    payout = account.pay_out(client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+    assert payout.is_credit is False
+    assert payout.signed_amount == usd("-100.00")
+
+
+def test_pay_out_of_zero_balance_raises_invalid_amount(client: Client) -> None:
+    account = Account(client.id, Currency.USD)
+
+    with pytest.raises(InvalidAmountError, match=re.escape("must be positive")):
+        account.pay_out(client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+
+def test_pay_out_of_closed_account_raises_account_closed(client: Client) -> None:
+    account = Account(client.id, Currency.USD)
+    account.close()
+
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {account.id} is closed")):
+        account.pay_out(client=client, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+
+def test_pay_out_for_another_client_raises_value_error(account: Account) -> None:
+    stranger = Client("Ben Jones")
+
+    with pytest.raises(ValueError, match=re.escape(f"does not own account {account.id}")):
+        account.pay_out(client=stranger, performed_by=TEST_USER_ID, clock=fixed_clock)
+
+    assert account.balance == usd("100.00")
+
+
+def test_pay_out_with_non_client_raises_type_error(account: Account) -> None:
+    with pytest.raises(TypeError, match=re.escape("client must be a Client")):
+        account.pay_out(client="Ann Smith", performed_by=TEST_USER_ID)  # type: ignore[arg-type]  # runtime guard
+
+
+def test_pay_out_with_non_utc_clock_raises_and_keeps_balance(
+    account: Account, client: Client
+) -> None:
+    with pytest.raises(ValueError, match=re.escape("must be timezone-aware UTC")):
+        account.pay_out(
+            client=client, performed_by=TEST_USER_ID, clock=lambda: datetime(2026, 1, 15, 9, 30)
+        )
+
+    assert account.balance == usd("100.00")
 
 
 # ---------- Invariant: balance == sum of transactions ----------
@@ -598,12 +744,15 @@ def test_transfer_to_account_in_other_currency_raises_currency_mismatch(
 def test_transfer_with_closed_account_raises_account_closed(
     account: Account, client: Client, other_account: Account, other_client: Client, side: str
 ) -> None:
-    closed = {"sender": account, "receiver": other_account}[side]
-    closed.status = AccountStatus.CLOSED
+    # Only an empty account can be closed, so a new empty one of the same owner stands in.
+    owner = {"sender": client, "receiver": other_client}[side]
+    closed = Account(owner.id, Currency.USD)
+    closed.close()
+    sender, receiver = {"sender": (closed, other_account), "receiver": (account, closed)}[side]
 
     with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed.id} is closed")):
-        account.transfer_to(
-            other_account,
+        sender.transfer_to(
+            receiver,
             usd("10.00"),
             client=client,
             receiver_client=other_client,
@@ -613,6 +762,7 @@ def test_transfer_with_closed_account_raises_account_closed(
 
     assert account.balance == usd("100.00")
     assert other_account.balance == usd("100.00")
+    assert closed.balance == ZERO_USD
 
 
 def test_transfer_more_than_balance_raises_insufficient_funds(

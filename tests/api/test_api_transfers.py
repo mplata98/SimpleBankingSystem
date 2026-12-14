@@ -14,7 +14,7 @@ from banking.bank import Bank
 from banking.transaction import MAX_TITLE_LENGTH, TransactionType
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
-from helpers import UNKNOWN_ID, assert_problem, close_in_storage, idempotency_header
+from helpers import UNKNOWN_ID, assert_problem, close_client_of, idempotency_header
 
 
 def transfer_body(from_id: UUID, to_id: UUID, amount: str = "10.00") -> dict[str, str]:
@@ -170,13 +170,13 @@ async def test_transfer_with_invalid_title_returns_422_invalid_transfer_title(
 @pytest.mark.parametrize("side", ["sender", "receiver"])
 async def test_transfer_with_closed_account_returns_409_account_closed(
     api: httpx.AsyncClient,
-    new_uow: UnitOfWorkFactory,
+    bank: Bank,
     opened_account: Account,
     opened_other_account: Account,
     side: str,
 ) -> None:
-    closed_id = {"sender": opened_account.id, "receiver": opened_other_account.id}[side]
-    await close_in_storage(new_uow, closed_id)
+    closed = {"sender": opened_account, "receiver": opened_other_account}[side]
+    await close_client_of(bank, closed)
 
     response = await api.post(
         "/api/v1/transfers",
@@ -185,7 +185,7 @@ async def test_transfer_with_closed_account_returns_409_account_closed(
     )
 
     assert_problem(response, status=409, code="account_closed")
-    assert response.json()["detail"] == f"Account {closed_id} is closed"
+    assert response.json()["detail"] == f"Account {closed.id} is closed"
 
 
 async def test_transfer_in_another_currency_returns_422_currency_mismatch(
@@ -312,11 +312,12 @@ async def test_customer_transfer_to_foreign_account_returns_201(
 
 async def test_customer_transfer_to_foreign_closed_account_returns_409_account_closed(
     customer_api: httpx.AsyncClient,
-    new_uow: UnitOfWorkFactory,
+    bank: Bank,
     opened_account: Account,
     opened_other_account: Account,
 ) -> None:
-    await close_in_storage(new_uow, opened_other_account.id)
+    # Ben Jones's client is closed; the customer acting is Ann Smith, whose login still works.
+    await close_client_of(bank, opened_other_account)
 
     response = await customer_api.post(
         "/api/v1/transfers",

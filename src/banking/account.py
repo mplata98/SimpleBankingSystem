@@ -6,9 +6,11 @@ from enum import StrEnum
 from typing import Final, Self, override
 from uuid import UUID, uuid4
 
-from banking.client import Client
+from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
+    ClientClosedError,
     CurrencyMismatchError,
     InsufficientFundsError,
     InvalidAmountError,
@@ -16,11 +18,18 @@ from banking.exceptions import (
     SameAccountTransferError,
 )
 from banking.money import Currency, Money, require_positive
-from banking.transaction import MAX_TITLE_LENGTH, Clock, Transaction, TransactionType, utc_now
+from banking.transaction import (
+    CLOSING_PAYOUT_TITLE,
+    MAX_TITLE_LENGTH,
+    Clock,
+    Transaction,
+    TransactionType,
+    utc_now,
+)
 
 
 class AccountStatus(StrEnum):
-    """Lifecycle status of an account. CR 14 adds closing."""
+    """Lifecycle status of an account: OPEN until close(), then CLOSED for good."""
 
     OPEN = "OPEN"
     CLOSED = "CLOSED"
@@ -29,7 +38,8 @@ class AccountStatus(StrEnum):
 class Account:
     """A client's account in one currency.
 
-    The balance changes only through deposit/withdraw/transfer_to.
+    The balance changes only through deposit/withdraw/transfer_to/pay_out; the status only
+    through close().
 
     Raises (on construction):
         TypeError: If client_id is not a UUID or currency is not a Currency.
@@ -37,7 +47,7 @@ class Account:
 
     # No history attribute: storing transactions is the ledger's job (CR 04), and __slots__
     # makes that structural (`account.transactions = []` raises AttributeError).
-    __slots__ = ("_balance", "client_id", "currency", "id", "status")
+    __slots__ = ("_balance", "_status", "client_id", "currency", "id")
 
     def __init__(self, client_id: UUID, currency: Currency) -> None:
         # Type hints are not enforced at runtime, so guard untyped callers (JSON, REPL).
@@ -50,8 +60,7 @@ class Account:
         # The client is referenced by ID, not held: clients and accounts are stored separately.
         self.client_id: Final[UUID] = client_id
         self.currency: Final[Currency] = currency
-        # A plain attribute, like Client.status: no rules govern it until CR 14 adds close().
-        self.status = AccountStatus.OPEN
+        self._status = AccountStatus.OPEN
         self._balance = Money(Decimal("0"), currency)
 
     @classmethod
@@ -73,6 +82,7 @@ class Account:
         Raises:
             TypeError: If client, currency or initial_balance has the wrong type.
             ValueError: If the clock does not return a UTC datetime.
+            ClientClosedError: If the client is closed.
             CurrencyMismatchError: If initial_balance is not in ``currency``.
             InvalidAmountError: If initial_balance is negative.
         """
@@ -84,6 +94,10 @@ class Account:
             raise TypeError(
                 f"Account initial_balance must be Money, not {type(initial_balance).__name__}"
             )
+        # Types first, then the client's state, then the amount (as in _check_operation). `is
+        # not ACTIVE` rather than `is CLOSED`, like Client: a status added later is rejected too.
+        if client.status is not ClientStatus.ACTIVE:
+            raise ClientClosedError(client.id)
         if initial_balance.currency is not currency:
             raise CurrencyMismatchError(currency, initial_balance.currency)
         if initial_balance.amount < 0:
@@ -97,8 +111,13 @@ class Account:
         return account, opening
 
     @property
+    def status(self) -> AccountStatus:
+        """OPEN, or CLOSED after close(). Changes only through close()."""
+        return self._status
+
+    @property
     def balance(self) -> Money:
-        """Current balance. Changes only through deposit(), withdraw() and transfer_to()."""
+        """Current balance. Changes only through deposit(), withdraw(), transfer_to(), pay_out()."""
         # Money is immutable, so handing out the stored object needs no defensive copy.
         return self._balance
 
@@ -222,6 +241,48 @@ class Account:
         receiver._balance = receiver_after
         return outgoing, incoming
 
+    def close(self) -> None:
+        """Close the account. Only an empty account can be closed; a closed one stays closed.
+
+        The history stays in the ledger. A closed account rejects every operation.
+
+        Raises:
+            AccountClosedError: If the account is already closed.
+            AccountNotEmptyError: If the balance is not zero.
+        """
+        if self._status is AccountStatus.CLOSED:
+            raise AccountClosedError(self.id)
+        if self._balance.amount != 0:  # Decimal compares by value: 0.00 == 0
+            raise AccountNotEmptyError(self.id, self._balance)
+        self._status = AccountStatus.CLOSED
+
+    def pay_out(self, *, client: Client, performed_by: UUID, clock: Clock = utc_now) -> Transaction:
+        """Pay the whole balance out of the bank; return the CLOSING_PAYOUT. Not stored here.
+
+        Used when a client is closed: the money leaves the bank ("paid out externally"; there is
+        no real payment integration) and the balance becomes zero, so the account can then be
+        closed. ``client`` and ``clock`` work as in deposit().
+
+        Raises:
+            TypeError: If client is not a Client.
+            ValueError: If client does not own this account, or the clock does not return a
+                UTC datetime.
+            AccountClosedError: If the account is closed.
+            InvalidAmountError: If the balance is zero: there is nothing to pay out.
+        """
+        # The balance is the amount, so the usual checks apply unchanged. A zero balance fails
+        # require_positive, which is right: a payout of nothing is not a payout.
+        self._check_operation(self._balance, client)
+        return self._record(
+            TransactionType.CLOSING_PAYOUT,
+            self._balance,
+            Money(Decimal("0"), self.currency),
+            client,
+            performed_by,
+            clock,
+            title=CLOSING_PAYOUT_TITLE,
+        )
+
     @override
     def __repr__(self) -> str:
         # Enum members are written by hand: an enum's own repr is <AccountStatus.OPEN: 'OPEN'>.
@@ -264,8 +325,10 @@ class Account:
         client: Client,
         performed_by: UUID,
         clock: Clock,
+        *,
+        title: str | None = None,
     ) -> Transaction:
-        """Build the transaction, then change the balance (deposit and withdraw).
+        """Build the transaction, then change the balance (deposit, withdraw and pay_out).
 
         The writers of ``_balance`` are this method and ``transfer_to``. Building first means
         any failure (for example a clock that returns a non-UTC time) leaves the account exactly
@@ -278,6 +341,7 @@ class Account:
             client=client,
             performed_by=performed_by,
             timestamp=clock(),
+            title=title,
         )
         self._balance = new_balance
         return transaction

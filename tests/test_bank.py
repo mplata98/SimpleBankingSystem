@@ -19,8 +19,10 @@ from banking.bank import Bank
 from banking.client import Client, ClientStatus
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
     AccountNotFoundError,
     BankingError,
+    ClientClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -62,7 +64,7 @@ from helpers import (
     SettableClock,
     YieldingUnitOfWork,
     add_client,
-    close_in_storage,
+    close_client_of,
     fixed_clock,
     usd,
 )
@@ -219,7 +221,7 @@ class CrashingClientUpdatesUnitOfWork(InMemoryUnitOfWork):
 
 
 class CrashingUsers:
-    """A UserRepository whose add() always fails."""
+    """A UserRepository whose every method fails."""
 
     async def add(self, user: User) -> None:
         raise SimulatedCrashError
@@ -228,6 +230,12 @@ class CrashingUsers:
         raise SimulatedCrashError
 
     async def get_by_username(self, username: str) -> User:
+        raise SimulatedCrashError
+
+    async def update(self, user: User) -> None:
+        raise SimulatedCrashError
+
+    async def get_by_client(self, client_id: UUID) -> User | None:
         raise SimulatedCrashError
 
 
@@ -262,10 +270,10 @@ class CrashingAuditLogUnitOfWork(InMemoryUnitOfWork):
         return CrashingAuditLog()
 
 
-# For transfers (CR 07): fail the N-th write of the whole operation, for N = 1 to 4. The counter
-# is shared by every unit of work the factory makes, so "write 3 fails" means write 3 of the
-# operation even if a (wrong) Bank split it over two units of work: the test then fails because
-# half the transfer was stored, not through a confusing DID NOT RAISE.
+# For transfers (CR 07) and closing a client (CR 14): fail the N-th write of the whole
+# operation. The counter is shared by every unit of work the factory makes, so "write 3 fails"
+# means write 3 of the operation even if a (wrong) Bank split it over two units of work: the
+# test then fails because half the operation was stored, not through a confusing DID NOT RAISE.
 
 
 class WriteCounter:
@@ -323,8 +331,77 @@ class CountingLedger:
         return await self._inner.list_by_account(account_id, start=start, end=end)
 
 
+class CountingClients:
+    """A ClientRepository that counts add() and update() with a WriteCounter (CR 14)."""
+
+    def __init__(self, inner: ClientRepository, writes: WriteCounter) -> None:
+        self._inner: Final = inner
+        self._writes: Final = writes
+
+    async def add(self, client: Client) -> None:
+        self._writes.tick()
+        await self._inner.add(client)
+
+    async def get(self, client_id: UUID) -> Client:
+        return await self._inner.get(client_id)
+
+    async def update(self, client: Client) -> None:
+        self._writes.tick()
+        await self._inner.update(client)
+
+    async def list_all(self) -> list[Client]:
+        return await self._inner.list_all()
+
+
+class CountingUsers:
+    """A UserRepository that counts add() and update() with a WriteCounter (CR 14)."""
+
+    def __init__(self, inner: UserRepository, writes: WriteCounter) -> None:
+        self._inner: Final = inner
+        self._writes: Final = writes
+
+    async def add(self, user: User) -> None:
+        self._writes.tick()
+        await self._inner.add(user)
+
+    async def get(self, user_id: UUID) -> User:
+        return await self._inner.get(user_id)
+
+    async def get_by_username(self, username: str) -> User:
+        return await self._inner.get_by_username(username)
+
+    async def update(self, user: User) -> None:
+        self._writes.tick()
+        await self._inner.update(user)
+
+    async def get_by_client(self, client_id: UUID) -> User | None:
+        return await self._inner.get_by_client(client_id)
+
+
+class CountingAuditLog:
+    """An AuditLogRepository that counts append() with a WriteCounter (CR 14)."""
+
+    def __init__(self, inner: AuditLogRepository, writes: WriteCounter) -> None:
+        self._inner: Final = inner
+        self._writes: Final = writes
+
+    async def append(self, entry: AuditEntry) -> None:
+        self._writes.tick()
+        await self._inner.append(entry)
+
+    async def list_newest_first(self, *, limit: int, offset: int) -> list[AuditEntry]:
+        return await self._inner.list_newest_first(limit=limit, offset=offset)
+
+    async def count(self) -> int:
+        return await self._inner.count()
+
+
 class CountingUnitOfWork(InMemoryUnitOfWork):
-    """An InMemoryUnitOfWork whose account and ledger writes go through a shared WriteCounter."""
+    """An InMemoryUnitOfWork whose writes all go through a shared WriteCounter.
+
+    Accounts and the ledger since CR 07; clients, users and the audit log since CR 14, for
+    close_client. A transfer writes none of the three, so its write count is unchanged.
+    """
 
     def __init__(self, storage: InMemoryStorage, *, writes: WriteCounter) -> None:
         super().__init__(storage)
@@ -339,6 +416,21 @@ class CountingUnitOfWork(InMemoryUnitOfWork):
     @override
     def transactions(self) -> TransactionRepository:
         return CountingLedger(super().transactions, self._writes)
+
+    @property
+    @override
+    def clients(self) -> ClientRepository:
+        return CountingClients(super().clients, self._writes)
+
+    @property
+    @override
+    def users(self) -> UserRepository:
+        return CountingUsers(super().users, self._writes)
+
+    @property
+    @override
+    def audit_log(self) -> AuditLogRepository:
+        return CountingAuditLog(super().audit_log, self._writes)
 
 
 # Fakes for the concurrency tests. The in-memory repositories are `async def` but never
@@ -1097,17 +1189,17 @@ async def test_operation_on_closed_account_raises_and_stores_nothing(
     operation: Callable[..., Awaitable[Transaction]],
     admin: User,
 ) -> None:
-    await close_in_storage(new_uow, opened_account.id)
+    await close_client_of(bank, opened_account)  # pays out the 100.00, then closes
 
     with pytest.raises(
         AccountClosedError, match=re.escape(f"Account {opened_account.id} is closed")
     ):
         await operation(bank, opened_account.id, usd("10.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("0.00")
     async with new_uow() as uow:
         ledger = await uow.transactions.list_by_account(opened_account.id)
-    assert len(ledger) == 1
+    assert len(ledger) == 2  # the opening deposit and the closing payout
 
 
 @OPERATIONS
@@ -1375,7 +1467,7 @@ async def test_inactive_actor_operates_nothing(
     opened_other_account: Account,
     call: _AccountCall,
 ) -> None:
-    customer.is_active = False  # the API never gets this far: it rejects the token with a 401
+    customer.deactivate()  # the API never gets this far: it rejects the token with a 401
 
     with pytest.raises(AccountNotFoundError):
         await call(bank, customer, opened_account.id, opened_other_account.id)
@@ -1665,18 +1757,22 @@ async def test_transfer_with_closed_account_raises_and_stores_nothing(
     side: str,
     admin: User,
 ) -> None:
-    closed_id = {"sender": opened_account.id, "receiver": opened_other_account.id}[side]
-    await close_in_storage(new_uow, closed_id)
+    closed, other = {
+        "sender": (opened_account, opened_other_account),
+        "receiver": (opened_other_account, opened_account),
+    }[side]
+    await close_client_of(bank, closed)  # pays out the 100.00, then closes
 
-    with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed_id} is closed")):
+    with pytest.raises(AccountClosedError, match=re.escape(f"Account {closed.id} is closed")):
         await bank.transfer(opened_account.id, opened_other_account.id, usd("10.00"), actor=admin)
 
-    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("100.00")
-    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
+    assert (await bank.get_account(closed.id, actor=admin)).balance == usd("0.00")
+    assert (await bank.get_account(other.id, actor=admin)).balance == usd("100.00")
     async with new_uow() as uow:
-        sender_ledger = await uow.transactions.list_by_account(opened_account.id)
-        receiver_ledger = await uow.transactions.list_by_account(opened_other_account.id)
-    assert len(sender_ledger) == len(receiver_ledger) == 1
+        closed_ledger = await uow.transactions.list_by_account(closed.id)
+        other_ledger = await uow.transactions.list_by_account(other.id)
+    assert len(closed_ledger) == 2  # the opening deposit and the closing payout
+    assert len(other_ledger) == 1
 
 
 @pytest.mark.parametrize("side", ["sender", "receiver"])
@@ -3046,19 +3142,18 @@ async def test_rejected_admin_action_logs_nothing(
 async def test_concurrent_admin_actions_lose_no_audit_entry(
     bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory
 ) -> None:
-    client = await add_client(bank, "Ann Smith")
+    clients = [await add_client(bank, f"Ann Smith {n}") for n in range(10)]
 
-    # racing_bank pauses before each commit, so all ten renames are in flight at once.
+    # racing_bank pauses before each commit. Ten different clients, so ten different client
+    # locks (CR 14): all ten renames are in flight at once. Renaming one client ten times would
+    # now run one rename after another, and the test could no longer catch a lost audit append.
     await asyncio.gather(
-        *(
-            racing_bank.rename_client(client.id, f"Ann Smith {n}", performed_by=TEST_USER_ID)
-            for n in range(10)
-        )
+        *(racing_bank.rename_client(c.id, "Ben Jones", performed_by=TEST_USER_ID) for c in clients)
     )
 
     entries = await audit_entries(new_uow)
     assert Counter(entry.action for entry in entries) == {
-        AuditAction.CLIENT_CREATED: 1,
+        AuditAction.CLIENT_CREATED: 10,
         AuditAction.CLIENT_RENAMED: 10,
     }
 
@@ -3069,9 +3164,14 @@ async def test_audit_log_holds_no_personal_data(bank: Bank, personal: str) -> No
     # page's generated repr includes every entry's repr, and so every details value.
     client = await add_client(bank, "Ann Smith", username="ann.smith")
     await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+    # CR 14: closing pays out money and disables the login; neither name nor username is logged.
+    await bank.open_account(client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID)
+    await bank.close_client(client.id, performed_by=TEST_USER_ID)
 
     page = await bank.audit_log()
 
+    # CLIENT_CREATED, CLIENT_RENAMED, ACCOUNT_OPENED, ACCOUNT_CLOSED and CLIENT_CLOSED
+    assert page.total == 5
     assert personal not in repr(page)
 
 
@@ -3167,3 +3267,677 @@ async def test_audit_log_with_invalid_page_raises(
 ) -> None:
     with pytest.raises(error, match=re.escape(message)):
         await bank.audit_log(**page)  # type: ignore[arg-type]  # runtime guard
+
+
+# Closing accounts and clients (CR 14). close_account closes one empty account; close_client
+# pays out and closes every account of a client, closes the client and disables its login, in
+# one unit of work. Both are logged.
+
+
+@pytest.fixture
+async def empty_account(bank: Bank) -> Account:
+    """Ann Smith's USD account, opened through ``bank`` with 0.00 USD: ready to be closed."""
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    return await bank.open_account(client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID)
+
+
+async def test_close_account_closes_an_empty_account(
+    bank: Bank, empty_account: Account, admin: User
+) -> None:
+    closed = await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+
+    assert closed.id == empty_account.id
+    assert closed.status is AccountStatus.CLOSED
+    loaded = await bank.get_account(empty_account.id, actor=admin)
+    assert loaded.status is AccountStatus.CLOSED
+    assert loaded.balance == usd("0.00")
+
+
+async def test_close_account_with_money_raises_and_changes_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
+) -> None:
+    with pytest.raises(
+        AccountNotEmptyError,
+        match=re.escape(
+            f"Account {opened_account.id} still holds 100.00 USD; "
+            "only an empty account can be closed"
+        ),
+    ):
+        await bank.close_account(opened_account.id, performed_by=TEST_USER_ID)
+
+    loaded = await bank.get_account(opened_account.id, actor=admin)
+    assert loaded.status is AccountStatus.OPEN
+    assert loaded.balance == usd("100.00")
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(opened_account.id)
+    assert len(ledger) == 1
+
+
+async def test_close_account_twice_raises_account_closed(
+    bank: Bank, empty_account: Account
+) -> None:
+    await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+
+    with pytest.raises(
+        AccountClosedError, match=re.escape(f"Account {empty_account.id} is closed")
+    ):
+        await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+
+
+# Each call gets (bank, actor, closed account ID, open account ID) and touches the closed one.
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda bank, actor, closed, _: bank.deposit(closed, usd("10.00"), actor=actor),
+        lambda bank, actor, closed, _: bank.withdraw(closed, usd("10.00"), actor=actor),
+        lambda bank, actor, closed, other: bank.transfer(closed, other, usd("10.00"), actor=actor),
+        lambda bank, actor, closed, other: bank.transfer(other, closed, usd("10.00"), actor=actor),
+    ],
+    ids=["deposit", "withdraw", "transfer-from", "transfer-to"],
+)
+async def test_closed_account_rejects_every_operation(
+    bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    empty_account: Account,
+    opened_other_account: Account,
+    admin: User,
+    call: _AccountCall,
+) -> None:
+    await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+
+    with pytest.raises(
+        AccountClosedError, match=re.escape(f"Account {empty_account.id} is closed")
+    ):
+        await call(bank, admin, empty_account.id, opened_other_account.id)
+
+    assert (await bank.get_account(opened_other_account.id, actor=admin)).balance == usd("100.00")
+    async with new_uow() as uow:
+        ledger = await uow.transactions.list_by_account(empty_account.id)
+    assert ledger == []
+
+
+async def test_close_unknown_account_raises_account_not_found(bank: Bank) -> None:
+    with pytest.raises(AccountNotFoundError, match=re.escape(f"Account {UNKNOWN_ID} not found")):
+        await bank.close_account(UNKNOWN_ID, performed_by=TEST_USER_ID)
+
+
+async def test_close_unknown_account_leaves_no_lock_behind(bank: Bank) -> None:
+    with pytest.raises(AccountNotFoundError):
+        await bank.close_account(UNKNOWN_ID, performed_by=TEST_USER_ID)
+
+    # White-box, as in test_operation_on_unknown_account_leaves_no_lock_behind. `in` on a
+    # defaultdict never inserts a key; only [] does.
+    assert UNKNOWN_ID not in bank._locks
+
+
+@pytest.mark.parametrize("name", ["account_id", "performed_by"])
+async def test_close_account_with_string_id_raises_type_error(
+    bank: Bank, empty_account: Account, name: str
+) -> None:
+    valid = {"account_id": empty_account.id, "performed_by": TEST_USER_ID}
+    arguments = valid | {name: str(valid[name])}
+    # Callable[..., ...] lets the test pass a str without a type: ignore.
+    close_account: Callable[..., Awaitable[Account]] = bank.close_account
+
+    with pytest.raises(TypeError, match=re.escape(f"{name} must be a UUID, not str")):
+        await close_account(**arguments)
+
+
+async def test_close_account_logs_account_closed_with_the_client(
+    bank: Bank, new_uow: UnitOfWorkFactory, empty_account: Account
+) -> None:
+    await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+
+    closed, opened, created = await audit_entries(new_uow)
+    assert closed.action is AuditAction.ACCOUNT_CLOSED
+    assert closed.target_id == empty_account.id
+    assert closed.performed_by == TEST_USER_ID
+    assert closed.details == {"client_id": str(empty_account.client_id)}
+    assert opened.action is AuditAction.ACCOUNT_OPENED
+    assert created.action is AuditAction.CLIENT_CREATED
+
+
+async def test_concurrent_close_and_deposit_never_both_succeed(
+    bank: Bank, racing_bank: Bank, empty_account: Account, admin: User
+) -> None:
+    # racing_bank pauses before every commit. With the account's lock, the deposit waits for
+    # the close to commit and then finds the account closed. Without it, the deposit reads the
+    # open account while the close is paused, and its commit writes the account back OPEN.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.close_account(empty_account.id, performed_by=TEST_USER_ID),
+            racing_bank.deposit(empty_account.id, usd("10.00"), actor=admin),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Account, AccountClosedError]
+    loaded = await bank.get_account(empty_account.id, actor=admin)
+    assert loaded.status is AccountStatus.CLOSED
+    assert loaded.balance == usd("0.00")
+
+
+def eur(amount: str) -> Money:
+    """Build a EUR Money, like helpers.usd()."""
+    return Money(Decimal(amount), Currency.EUR)
+
+
+@pytest.fixture
+async def ann_accounts(bank: Bank) -> tuple[Account, Account]:
+    """Ann Smith (login ``ann.smith``) with a USD account at 100.00 and a EUR account at 50.00."""
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    dollars = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    euros = await bank.open_account(
+        client.id, Currency.EUR, eur("50.00"), performed_by=TEST_USER_ID
+    )
+    return dollars, euros
+
+
+async def ledger_total(new_uow: UnitOfWorkFactory, account: Account) -> Money:
+    """The sum of the account's committed ledger entries: it must equal the balance."""
+    ledger = await ledger_of(new_uow, account.id)
+    return sum((t.signed_amount for t in ledger), start=Money(Decimal("0"), account.currency))
+
+
+async def test_close_client_marks_the_client_closed(
+    bank: Bank, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, _ = ann_accounts
+
+    closed = await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    assert closed.id == dollars.client_id
+    assert closed.status is ClientStatus.CLOSED
+    assert (await bank.get_client(dollars.client_id)).status is ClientStatus.CLOSED
+
+
+async def test_close_client_pays_out_every_balance(
+    bank: Bank, new_uow: UnitOfWorkFactory, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, euros = ann_accounts
+
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    [_, dollar_payout] = await ledger_of(new_uow, dollars.id)
+    [_, euro_payout] = await ledger_of(new_uow, euros.id)
+    assert dollar_payout.type is TransactionType.CLOSING_PAYOUT
+    assert dollar_payout.amount == usd("100.00")
+    assert dollar_payout.balance_after == usd("0.00")
+    assert dollar_payout.title == "Paid out externally"
+    assert dollar_payout.performed_by == TEST_USER_ID
+    assert dollar_payout.timestamp == FIXED_TIME
+    assert euro_payout.type is TransactionType.CLOSING_PAYOUT
+    assert euro_payout.amount == eur("50.00")
+    assert euro_payout.balance_after == eur("0.00")
+
+
+async def test_close_client_closes_every_account(
+    bank: Bank, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, _ = ann_accounts
+
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    accounts = await bank.list_accounts(dollars.client_id)
+    assert [(a.status, a.balance) for a in accounts] == [
+        (AccountStatus.CLOSED, usd("0.00")),
+        (AccountStatus.CLOSED, eur("0.00")),
+    ]
+
+
+async def test_close_client_disables_the_login(
+    bank: Bank, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, _ = ann_accounts
+
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    login = await bank.get_user_by_username("ann.smith")  # kept, so the username stays taken
+    assert login.is_active is False
+
+
+async def test_close_client_keeps_the_ledger_invariant(
+    bank: Bank, new_uow: UnitOfWorkFactory, ann_accounts: tuple[Account, Account], admin: User
+) -> None:
+    dollars, euros = ann_accounts
+
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    assert await ledger_total(new_uow, dollars) == usd("0.00")
+    assert await ledger_total(new_uow, euros) == eur("0.00")
+    assert (await bank.get_account(dollars.id, actor=admin)).balance == usd("0.00")
+    assert (await bank.get_account(euros.id, actor=admin)).balance == eur("0.00")
+
+
+async def test_close_client_closes_empty_accounts_without_payout(
+    bank: Bank, new_uow: UnitOfWorkFactory, empty_account: Account, admin: User
+) -> None:
+    await bank.close_client(empty_account.client_id, performed_by=TEST_USER_ID)
+
+    assert (await bank.get_account(empty_account.id, actor=admin)).status is AccountStatus.CLOSED
+    assert await ledger_of(new_uow, empty_account.id) == []  # no zero-amount entry
+
+
+async def test_close_client_skips_accounts_closed_earlier(
+    bank: Bank, new_uow: UnitOfWorkFactory, empty_account: Account, admin: User
+) -> None:
+    await bank.close_account(empty_account.id, performed_by=TEST_USER_ID)
+    other = await bank.open_account(
+        empty_account.client_id, Currency.USD, usd("10.00"), performed_by=TEST_USER_ID
+    )
+
+    await bank.close_client(empty_account.client_id, performed_by=TEST_USER_ID)
+
+    assert (await bank.get_account(other.id, actor=admin)).status is AccountStatus.CLOSED
+    entries = await audit_entries(new_uow)
+    # One ACCOUNT_CLOSED from close_account, one from close_client (for `other` only).
+    assert [e.target_id for e in entries if e.action is AuditAction.ACCOUNT_CLOSED] == [
+        other.id,
+        empty_account.id,
+    ]
+
+
+async def test_close_client_without_accounts_closes_the_client(bank: Bank) -> None:
+    client = await add_client(bank, "Ann Smith")
+
+    closed = await bank.close_client(client.id, performed_by=TEST_USER_ID)
+
+    assert closed.status is ClientStatus.CLOSED
+
+
+async def test_close_client_twice_raises_client_closed_and_logs_nothing_more(
+    bank: Bank, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, _ = ann_accounts
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+    before = await bank.audit_log()
+
+    with pytest.raises(ClientClosedError, match=re.escape(f"Client {dollars.client_id} is closed")):
+        await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    assert await bank.audit_log() == before
+
+
+async def test_close_unknown_client_raises_client_not_found(bank: Bank) -> None:
+    with pytest.raises(ClientNotFoundError, match=re.escape(f"Client {UNKNOWN_ID} not found")):
+        await bank.close_client(UNKNOWN_ID, performed_by=TEST_USER_ID)
+
+
+@pytest.mark.parametrize("name", ["client_id", "performed_by"])
+async def test_close_client_with_string_id_raises_type_error(
+    bank: Bank, ann_accounts: tuple[Account, Account], name: str
+) -> None:
+    valid = {"client_id": ann_accounts[0].client_id, "performed_by": TEST_USER_ID}
+    arguments = valid | {name: str(valid[name])}
+    close_client: Callable[..., Awaitable[Client]] = bank.close_client
+
+    with pytest.raises(TypeError, match=re.escape(f"{name} must be a UUID, not str")):
+        await close_client(**arguments)
+
+
+# Each call gets (bank, client ID) and uses a client lock for that ID.
+type _ClientLockingCall = Callable[[Bank, UUID], Awaitable[object]]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda bank, client_id: bank.close_client(client_id, performed_by=TEST_USER_ID),
+        lambda bank, client_id: bank.rename_client(
+            client_id, "Ann Jones", performed_by=TEST_USER_ID
+        ),
+        lambda bank, client_id: bank.open_account(
+            client_id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+        ),
+    ],
+    ids=["close-client", "rename-client", "open-account"],
+)
+async def test_client_locking_method_with_unknown_client_leaves_no_client_lock_behind(
+    bank: Bank, call: _ClientLockingCall
+) -> None:
+    with pytest.raises(ClientNotFoundError):
+        await call(bank, UNKNOWN_ID)
+
+    # On the key, not on emptiness: other clients' locks may exist. `in` never inserts.
+    assert UNKNOWN_ID not in bank._client_locks
+
+
+@pytest.mark.parametrize(
+    "fail_at",
+    range(1, 10),
+    ids=[
+        "dollar-payout",
+        "dollar-account",
+        "euro-payout",
+        "euro-account",
+        "client",
+        "login",
+        "dollar-audit",
+        "euro-audit",
+        "client-audit",
+    ],
+)
+async def test_close_client_stores_nothing_when_any_write_fails(
+    bank: Bank,
+    storage: InMemoryStorage,
+    new_uow: UnitOfWorkFactory,
+    ann_accounts: tuple[Account, Account],
+    admin: User,
+    fail_at: int,
+) -> None:
+    dollars, euros = ann_accounts
+    audit_before = (await bank.audit_log()).total
+    writes = WriteCounter(fail_at)
+    crashing_bank = Bank(
+        new_uow=lambda: CountingUnitOfWork(storage, writes=writes), clock=fixed_clock
+    )
+
+    with pytest.raises(SimulatedCrashError):
+        await crashing_bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    # Nine writes, one unit of work: whichever fails, nothing is stored. repr(storage) is not
+    # enough here: it shows counts, and an update doesn't change a count.
+    assert (await bank.get_client(dollars.client_id)).status is ClientStatus.ACTIVE
+    loaded_dollars = await bank.get_account(dollars.id, actor=admin)
+    loaded_euros = await bank.get_account(euros.id, actor=admin)
+    assert (loaded_dollars.status, loaded_dollars.balance) == (AccountStatus.OPEN, usd("100.00"))
+    assert (loaded_euros.status, loaded_euros.balance) == (AccountStatus.OPEN, eur("50.00"))
+    assert (await bank.get_user_by_username("ann.smith")).is_active is True
+    assert len(await ledger_of(new_uow, dollars.id)) == len(await ledger_of(new_uow, euros.id)) == 1
+    assert (await bank.audit_log()).total == audit_before
+
+
+async def test_close_client_without_a_login_raises_runtime_error_and_stores_nothing(
+    bank: Bank, new_uow: UnitOfWorkFactory, admin: User
+) -> None:
+    # A broken invariant made by hand: create_client always stores a login with its client.
+    client = Client("Ann Smith")
+    account, opening = Account.open(
+        client, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID, clock=fixed_clock
+    )
+    assert opening is not None  # narrows the type for mypy
+    async with new_uow() as uow:
+        await uow.clients.add(client)
+        await uow.accounts.add(account)
+        await uow.transactions.append(opening)
+
+    with pytest.raises(RuntimeError, match=re.escape(f"Client {client.id} has no login")):
+        await bank.close_client(client.id, performed_by=TEST_USER_ID)
+
+    loaded = await bank.get_account(account.id, actor=admin)
+    assert (loaded.status, loaded.balance) == (AccountStatus.OPEN, usd("100.00"))
+    assert (await bank.get_client(client.id)).status is ClientStatus.ACTIVE
+    # The failed close released every lock it took (AsyncExitStack unwinds on errors too):
+    # the same Bank can still take the account's lock and the client's lock. A leaked lock
+    # would make one of these wait forever, so the hang guard fails the test instead.
+    async with asyncio.timeout(1):
+        await bank.deposit(account.id, usd("10.00"), actor=admin)
+        await bank.rename_client(client.id, "Ann Jones", performed_by=TEST_USER_ID)
+
+
+# Closed clients and accounts stay readable (AC3).
+
+
+async def test_closed_client_and_accounts_remain_readable(
+    bank: Bank, ann_accounts: tuple[Account, Account], admin: User
+) -> None:
+    dollars, euros = ann_accounts
+
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    assert (await bank.get_client(dollars.client_id)).status is ClientStatus.CLOSED
+    assert [c.status for c in await bank.list_clients()] == [ClientStatus.CLOSED]
+    assert [a.id for a in await bank.list_accounts(dollars.client_id)] == [dollars.id, euros.id]
+    assert (await bank.get_account(euros.id, actor=admin)).status is AccountStatus.CLOSED
+
+
+async def test_statement_of_closed_account_shows_the_closing_payout(
+    bank: Bank, ann_accounts: tuple[Account, Account], admin: User
+) -> None:
+    dollars, _ = ann_accounts
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    statement = await bank.statement(dollars.id, actor=admin)
+
+    assert [t.type for t in statement.transactions] == [
+        TransactionType.DEPOSIT,
+        TransactionType.CLOSING_PAYOUT,
+    ]
+    assert statement.total_out == usd("100.00")
+    assert statement.closing_balance == usd("0.00")
+    assert statement.account.status is AccountStatus.CLOSED
+
+
+async def test_balances_report_includes_closed_clients_and_accounts(
+    bank: Bank, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, _ = ann_accounts
+    await bank.close_client(dollars.client_id, performed_by=TEST_USER_ID)
+
+    report = await bank.balances_report()
+
+    [entry] = report.clients
+    assert entry.client.status is ClientStatus.CLOSED
+    assert [a.status for a in entry.accounts] == [AccountStatus.CLOSED, AccountStatus.CLOSED]
+    assert report.totals == {Currency.USD: usd("0.00"), Currency.EUR: eur("0.00")}
+
+
+# The audit log of closing (AC5).
+
+
+async def test_close_client_logs_one_account_closed_per_account_and_client_closed(
+    bank: Bank, new_uow: UnitOfWorkFactory, ann_accounts: tuple[Account, Account]
+) -> None:
+    dollars, euros = ann_accounts
+    client_id = dollars.client_id
+    login = await bank.get_user_by_username("ann.smith")
+
+    await bank.close_client(client_id, performed_by=TEST_USER_ID)
+
+    # Equal times: the later-stored entry first. Exact details: IDs only, never an amount.
+    client_closed, euros_closed, dollars_closed, *arrangement = await audit_entries(new_uow)
+    assert client_closed.action is AuditAction.CLIENT_CLOSED
+    assert client_closed.target_id == client_id
+    assert client_closed.performed_by == TEST_USER_ID
+    assert client_closed.details == {"user_id": str(login.id)}
+    assert euros_closed.action is AuditAction.ACCOUNT_CLOSED
+    assert euros_closed.target_id == euros.id
+    assert euros_closed.details == {"client_id": str(client_id)}
+    assert dollars_closed.action is AuditAction.ACCOUNT_CLOSED
+    assert dollars_closed.target_id == dollars.id
+    assert dollars_closed.details == {"client_id": str(client_id)}
+    assert dollars_closed.performed_by == TEST_USER_ID
+    assert len(arrangement) == 3  # CLIENT_CREATED and two ACCOUNT_OPENED
+
+
+async def leave_as_is(bank: Bank, account: Account) -> None:
+    """Arrange nothing more: the account stays open, with its 100.00."""
+
+
+async def close_its_client(bank: Bank, account: Account) -> None:
+    """Close the account's client first (which closes the account too)."""
+    await bank.close_client(account.client_id, performed_by=TEST_USER_ID)
+
+
+@pytest.mark.parametrize(
+    ("arrange", "action", "error"),
+    [
+        (
+            leave_as_is,
+            lambda bank, account: bank.close_account(account.id, performed_by=TEST_USER_ID),
+            AccountNotEmptyError,
+        ),
+        (
+            close_its_client,
+            lambda bank, account: bank.close_account(account.id, performed_by=TEST_USER_ID),
+            AccountClosedError,
+        ),
+        (
+            close_its_client,
+            lambda bank, account: bank.close_client(account.client_id, performed_by=TEST_USER_ID),
+            ClientClosedError,
+        ),
+    ],
+    ids=["account-not-empty", "account-already-closed", "client-already-closed"],
+)
+async def test_rejected_close_logs_nothing(
+    bank: Bank,
+    opened_account: Account,
+    arrange: Callable[[Bank, Account], Awaitable[None]],
+    action: Callable[[Bank, Account], Awaitable[object]],
+    error: type[Exception],
+) -> None:
+    await arrange(bank, opened_account)
+    before = await bank.audit_log()
+
+    with pytest.raises(error):
+        await action(bank, opened_account)
+
+    assert await bank.audit_log() == before
+
+
+# Closing next to concurrent money operations. All use racing_bank (a yield before every
+# commit) and asyncio.timeout(1) as a hang guard.
+
+
+async def test_concurrent_close_client_and_deposit_keep_the_ledger_invariant(
+    bank: Bank,
+    racing_bank: Bank,
+    new_uow: UnitOfWorkFactory,
+    opened_account: Account,
+    admin: User,
+) -> None:
+    # The deposit takes the account's lock first; the close waits for it and pays out 150.00.
+    # Without the account locks the close pays out the 100.00 it read, the deposit's commit is
+    # overwritten, and the ledger sums to 50.00 while the balance is 0.00.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID),
+            racing_bank.deposit(opened_account.id, usd("50.00"), actor=admin),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Client, Transaction]
+    assert (await bank.get_account(opened_account.id, actor=admin)).balance == usd("0.00")
+    assert await ledger_total(new_uow, opened_account) == usd("0.00")
+    *_, payout = await ledger_of(new_uow, opened_account.id)
+    assert payout.amount == usd("150.00")
+
+
+async def test_concurrent_close_client_and_transfers_do_not_deadlock(
+    bank: Bank, racing_bank: Bank, new_uow: UnitOfWorkFactory, admin: User
+) -> None:
+    client = await add_client(bank, "Ann Smith")
+    first = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    second = await bank.open_account(
+        client.id, Currency.USD, usd("100.00"), performed_by=TEST_USER_ID
+    )
+    pairs = ((first.id, second.id), (second.id, first.id))
+
+    # Transfers queued after the close fail with AccountClosedError; only the end state counts.
+    async with asyncio.timeout(1):
+        await asyncio.gather(
+            racing_bank.close_client(client.id, performed_by=TEST_USER_ID),
+            *(
+                racing_bank.transfer(source, target, usd("1.00"), actor=admin)
+                for _ in range(50)
+                for source, target in pairs
+            ),
+            return_exceptions=True,
+        )
+
+    for_first = await bank.get_account(first.id, actor=admin)
+    for_second = await bank.get_account(second.id, actor=admin)
+    assert (for_first.status, for_first.balance) == (AccountStatus.CLOSED, usd("0.00"))
+    assert (for_second.status, for_second.balance) == (AccountStatus.CLOSED, usd("0.00"))
+    assert await ledger_total(new_uow, first) == await ledger_total(new_uow, second) == usd("0.00")
+
+
+async def test_keyed_retry_after_close_client_replays_the_original(
+    bank: Bank, new_uow: UnitOfWorkFactory, opened_account: Account, admin: User
+) -> None:
+    original = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    # The retry asks "what happened to my request?": it did succeed, so it is replayed.
+    replay = await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key=KEY)
+
+    assert replay.id == original.id
+    assert len(await ledger_of(new_uow, opened_account.id)) == 3  # opening, deposit, payout
+    with pytest.raises(AccountClosedError):
+        await bank.deposit(opened_account.id, usd("10.00"), actor=admin, idempotency_key="key-2")
+
+
+# A closed client is frozen (Q5), and client writes are serialised by the client's lock (Q6).
+
+
+async def test_rename_closed_client_raises_client_closed(
+    bank: Bank, opened_account: Account
+) -> None:
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    with pytest.raises(
+        ClientClosedError, match=re.escape(f"Client {opened_account.client_id} is closed")
+    ):
+        await bank.rename_client(opened_account.client_id, "Ann Jones", performed_by=TEST_USER_ID)
+
+    assert (await bank.get_client(opened_account.client_id)).name == "Ann Smith"
+
+
+async def test_open_account_for_closed_client_raises_client_closed(
+    bank: Bank, opened_account: Account
+) -> None:
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    with pytest.raises(
+        ClientClosedError, match=re.escape(f"Client {opened_account.client_id} is closed")
+    ):
+        await bank.open_account(
+            opened_account.client_id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID
+        )
+
+    assert [a.id for a in await bank.list_accounts(opened_account.client_id)] == [opened_account.id]
+
+
+async def test_concurrent_close_client_and_rename_lose_no_update(
+    bank: Bank, racing_bank: Bank, opened_account: Account
+) -> None:
+    client_id = opened_account.client_id
+
+    # The rename waits for the client's lock and then finds the client closed. Without the
+    # lock it renames the copy it read while the client was still active and "succeeds".
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.close_client(client_id, performed_by=TEST_USER_ID),
+            racing_bank.rename_client(client_id, "Ann Jones", performed_by=TEST_USER_ID),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Client, ClientClosedError]
+    loaded = await bank.get_client(client_id)
+    assert (loaded.status, loaded.name) == (ClientStatus.CLOSED, "Ann Smith")
+
+
+async def test_concurrent_close_client_and_open_account_leave_no_open_account(
+    bank: Bank, racing_bank: Bank, opened_account: Account
+) -> None:
+    client_id = opened_account.client_id
+
+    # open_account waits for the client's lock and then finds the client closed. Without the
+    # lock (or with the account IDs read before it), an OPEN account ends up under a CLOSED
+    # client, missed by the close.
+    async with asyncio.timeout(1):
+        results = await asyncio.gather(
+            racing_bank.close_client(client_id, performed_by=TEST_USER_ID),
+            racing_bank.open_account(
+                client_id, Currency.USD, usd("10.00"), performed_by=TEST_USER_ID
+            ),
+            return_exceptions=True,
+        )
+
+    assert [type(result) for result in results] == [Client, ClientClosedError]
+    accounts = await bank.list_accounts(client_id)
+    assert [a.status for a in accounts] == [AccountStatus.CLOSED]

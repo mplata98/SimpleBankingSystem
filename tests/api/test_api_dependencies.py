@@ -14,10 +14,12 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 
+from banking.account import Account
 from banking.api.dependencies import AdminDep, CurrentUserDep
 from banking.api.main import create_app
 from banking.api.security import _dummy_hash
 from banking.api.settings import Settings
+from banking.bank import Bank
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import Role, User
 from helpers import (
@@ -25,6 +27,7 @@ from helpers import (
     TEST_PASSWORD,
     TEST_PASSWORD_HASH,
     TEST_SECRET_KEY,
+    TEST_USER_ID,
     assert_problem,
     bearer,
     idempotency_header,
@@ -137,7 +140,7 @@ async def unknown_user(new_uow: UnitOfWorkFactory, settings: Settings) -> dict[s
 
 async def inactive_user(new_uow: UnitOfWorkFactory, settings: Settings) -> dict[str, str]:
     user = User(username="former.admin", password_hash=TEST_PASSWORD_HASH, role=Role.ADMIN)
-    user.is_active = False  # stored directly: Bank has no way to deactivate a user until CR 14
+    user.deactivate()  # an inactive admin: only a client's login is disabled through Bank
     async with new_uow() as uow:
         await uow.users.add(user)
     return bearer(user, settings)
@@ -198,6 +201,23 @@ async def test_valid_token_resolves_the_user(
 
     assert response.status_code == 200
     assert response.json() == {"id": str(customer.id), "role": "CUSTOMER"}
+
+
+async def test_closed_clients_token_is_rejected_at_once(
+    protected_app: FastAPI,
+    customer_api: httpx.AsyncClient,
+    bank: Bank,
+    opened_account: Account,
+) -> None:
+    before = await customer_api.get("/test/whoami")  # the token works
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)
+
+    # The same token, not yet expired: the user is re-read on every request, now inactive.
+    response = await customer_api.get("/test/whoami")
+
+    assert before.status_code == 200
+    assert_problem(response, status=401, code="not_authenticated")
+    assert response.json()["detail"] == "Could not validate credentials"
 
 
 async def test_require_admin_returns_the_admin(

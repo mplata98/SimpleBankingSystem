@@ -8,10 +8,18 @@ import httpx
 import jwt
 import pytest
 
+from banking.account import Account
 from banking.bank import Bank
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import Role, User
-from helpers import TEST_PASSWORD, TEST_PASSWORD_HASH, TEST_SECRET_KEY, add_client, assert_problem
+from helpers import (
+    TEST_PASSWORD,
+    TEST_PASSWORD_HASH,
+    TEST_SECRET_KEY,
+    TEST_USER_ID,
+    add_client,
+    assert_problem,
+)
 
 LOGIN = "/api/v1/auth/token"
 
@@ -122,7 +130,7 @@ async def test_login_of_inactive_user_returns_401_not_authenticated(
     anonymous_api: httpx.AsyncClient, new_uow: UnitOfWorkFactory
 ) -> None:
     former = User(username="former.admin", password_hash=TEST_PASSWORD_HASH, role=Role.ADMIN)
-    former.is_active = False  # stored directly: Bank can't deactivate a user until CR 14
+    former.deactivate()  # an inactive admin: only a client's login is disabled through Bank
     async with new_uow() as uow:
         await uow.users.add(former)
 
@@ -130,6 +138,19 @@ async def test_login_of_inactive_user_returns_401_not_authenticated(
 
     assert_problem(response, status=401, code="not_authenticated")
     assert response.json()["detail"] == "Incorrect username or password"  # as a wrong password
+
+
+async def test_closed_clients_login_returns_401_like_a_wrong_password(
+    anonymous_api: httpx.AsyncClient, bank: Bank, opened_account: Account
+) -> None:
+    wrong = await anonymous_api.post(LOGIN, data=credentials(password="wrong-password-0000"))
+    await bank.close_client(opened_account.client_id, performed_by=TEST_USER_ID)  # ann.smith's
+
+    response = await anonymous_api.post(LOGIN, data=credentials())  # the right password
+
+    assert_problem(response, status=401, code="not_authenticated")
+    # The same answer as a wrong password: nothing tells the client is closed.
+    assert response.json() == wrong.json()
 
 
 async def test_login_without_password_returns_422_validation_error(

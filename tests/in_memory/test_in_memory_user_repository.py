@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from banking.client import Client
 from banking.exceptions import UsernameTakenError, UserNotFoundError
 from banking.in_memory import InMemoryUserRepository
 from banking.unit_of_work import UnitOfWorkFactory
@@ -107,12 +108,76 @@ async def test_changing_a_user_after_add_changes_nothing(
 ) -> None:
     async with new_uow() as uow:
         await uow.users.add(user)
-        user.is_active = False  # the repository stored a copy, not this object
+        user.deactivate()  # the repository stored a copy, not this object
 
     async with new_uow() as uow:
         loaded = await uow.users.get(user.id)
 
     assert loaded.is_active is True
+
+
+async def test_update_replaces_the_stored_user(new_uow: UnitOfWorkFactory, user: User) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)
+
+    async with new_uow() as uow:
+        loaded = await uow.users.get(user.id)
+        loaded.deactivate()
+        await uow.users.update(loaded)
+
+    async with new_uow() as uow:
+        reloaded = await uow.users.get(user.id)
+    assert reloaded.is_active is False
+    assert reloaded.username == "ann.smith"
+
+
+async def test_update_unknown_user_raises_user_not_found(
+    new_uow: UnitOfWorkFactory, user: User
+) -> None:
+    async with new_uow() as uow:
+        with pytest.raises(UserNotFoundError, match=re.escape(f"User {user.id} not found")):
+            await uow.users.update(user)
+
+
+@pytest.mark.parametrize("value", [None, "ann.smith", uuid4()], ids=["none", "str", "uuid"])
+async def test_update_non_user_raises_type_error(new_uow: UnitOfWorkFactory, value: object) -> None:
+    async with new_uow() as uow:
+        with pytest.raises(TypeError, match=re.escape("user must be a User, not ")):
+            await uow.users.update(value)  # type: ignore[arg-type]  # runtime guard
+
+
+async def test_get_by_client_returns_a_copy_of_the_login(
+    new_uow: UnitOfWorkFactory, client: Client, user: User
+) -> None:
+    admin = User(username="admin", password_hash=user.password_hash, role=Role.ADMIN)
+    async with new_uow() as uow:
+        await uow.users.add(admin)  # client_id None: never a client's login
+        await uow.users.add(user)
+
+    async with new_uow() as uow:
+        loaded = await uow.users.get_by_client(client.id)
+
+    assert loaded is not None
+    assert loaded is not user
+    assert loaded.id == user.id
+
+
+async def test_get_by_client_without_login_returns_none(new_uow: UnitOfWorkFactory) -> None:
+    async with new_uow() as uow:
+        loaded = await uow.users.get_by_client(uuid4())
+
+    assert loaded is None
+
+
+async def test_get_by_client_sees_staged_users(
+    new_uow: UnitOfWorkFactory, client: Client, user: User
+) -> None:
+    async with new_uow() as uow:
+        await uow.users.add(user)  # only staged in this block
+        loaded = await uow.users.get_by_client(client.id)
+
+    assert loaded is not None
+    assert loaded.id == user.id
 
 
 def test_repr_shows_counts_not_usernames(user: User) -> None:

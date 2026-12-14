@@ -6,17 +6,17 @@ from typing import Any
 import httpx
 import pytest
 
-from banking.account import Account
+from banking.account import Account, AccountStatus
+from banking.audit import AuditAction
 from banking.bank import Bank
 from banking.money import Currency
-from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
 from helpers import (
     TEST_USER_ID,
     UNKNOWN_ID,
     add_client,
     assert_problem,
-    close_in_storage,
+    close_client_of,
     idempotency_header,
     usd,
 )
@@ -250,9 +250,9 @@ async def test_money_operation_on_unknown_account_returns_404_account_not_found(
 
 @MONEY_PATHS
 async def test_money_operation_on_closed_account_returns_409_account_closed(
-    api: httpx.AsyncClient, new_uow: UnitOfWorkFactory, opened_account: Account, path: str
+    api: httpx.AsyncClient, bank: Bank, opened_account: Account, path: str
 ) -> None:
-    await close_in_storage(new_uow, opened_account.id)
+    await close_client_of(bank, opened_account)
 
     response = await api.post(
         f"/api/v1/accounts/{opened_account.id}/{path}",
@@ -530,3 +530,101 @@ async def test_statement_with_unknown_query_parameter_returns_422_validation_err
     error = response.json()["errors"][0]
     assert error["loc"] == ["query", name]
     assert error["type"] == "extra_forbidden"
+
+
+# Closing an account (CR 14): admins only, and only at a zero balance.
+
+
+@pytest.fixture
+async def empty_account(bank: Bank) -> Account:
+    """Ann Smith's USD account at 0.00, opened through ``bank``: ready to be closed."""
+    client = await add_client(bank, "Ann Smith", username="ann.smith")
+    return await bank.open_account(client.id, Currency.USD, usd("0.00"), performed_by=TEST_USER_ID)
+
+
+async def test_close_account_returns_200_with_the_closed_account(
+    api: httpx.AsyncClient, empty_account: Account
+) -> None:
+    response = await api.post(f"/api/v1/accounts/{empty_account.id}/close")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": str(empty_account.id),
+        "client_id": str(empty_account.client_id),
+        "currency": "USD",
+        "status": "CLOSED",
+        "balance": {"amount": "0.00", "currency": "USD"},
+    }
+
+
+async def test_close_account_with_money_returns_409_account_not_empty(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(f"/api/v1/accounts/{opened_account.id}/close")
+
+    assert_problem(response, status=409, code="account_not_empty")
+    assert response.json()["detail"] == (
+        f"Account {opened_account.id} still holds 100.00 USD; only an empty account can be closed"
+    )
+    still_open = await api.get(f"/api/v1/accounts/{opened_account.id}")
+    assert still_open.json()["status"] == "OPEN"
+
+
+async def test_close_closed_account_returns_409_account_closed(
+    api: httpx.AsyncClient, empty_account: Account
+) -> None:
+    await api.post(f"/api/v1/accounts/{empty_account.id}/close")
+
+    response = await api.post(f"/api/v1/accounts/{empty_account.id}/close")
+
+    assert_problem(response, status=409, code="account_closed")
+
+
+async def test_close_unknown_account_returns_404_account_not_found(api: httpx.AsyncClient) -> None:
+    response = await api.post(f"/api/v1/accounts/{UNKNOWN_ID}/close")
+
+    assert_problem(response, status=404, code="account_not_found")
+
+
+async def test_close_account_with_malformed_id_returns_422_validation_error(
+    api: httpx.AsyncClient,
+) -> None:
+    response = await api.post("/api/v1/accounts/not-a-uuid/close")
+
+    assert_problem(response, status=422, code="validation_error")
+
+
+async def test_deposit_after_close_returns_409_account_closed(
+    api: httpx.AsyncClient, empty_account: Account
+) -> None:
+    await api.post(f"/api/v1/accounts/{empty_account.id}/close")
+
+    response = await api.post(
+        f"/api/v1/accounts/{empty_account.id}/deposits",
+        json={"amount": "10.00", "currency": "USD"},
+        headers=idempotency_header(),
+    )
+
+    assert_problem(response, status=409, code="account_closed")
+
+
+async def test_customer_closing_own_account_returns_403_forbidden(
+    customer_api: httpx.AsyncClient, bank: Bank, admin: User, opened_account: Account
+) -> None:
+    await bank.withdraw(opened_account.id, usd("100.00"), actor=admin)  # empty: only the role fails
+
+    response = await customer_api.post(f"/api/v1/accounts/{opened_account.id}/close")
+
+    assert_problem(response, status=403, code="forbidden")
+    assert (await bank.get_account(opened_account.id, actor=admin)).status is AccountStatus.OPEN
+
+
+async def test_close_account_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User, empty_account: Account
+) -> None:
+    await api.post(f"/api/v1/accounts/{empty_account.id}/close")
+
+    closed, *_ = (await bank.audit_log()).entries
+    assert closed.action is AuditAction.ACCOUNT_CLOSED
+    assert closed.target_id == empty_account.id
+    assert closed.performed_by == admin.id

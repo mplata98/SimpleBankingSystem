@@ -51,7 +51,7 @@ class User:
         InvalidUsernameError: If username breaks the username rules.
     """
 
-    __slots__ = ("client_id", "id", "is_active", "password_hash", "role", "username")
+    __slots__ = ("_is_active", "client_id", "id", "password_hash", "role", "username")
 
     # Keyword-only (the bare *): username and password_hash are both str at runtime, so
     # swapping them positionally would type-check and silently store the password as the name.
@@ -68,8 +68,12 @@ class User:
         self.role: Final = _validated_role(role)
         self.client_id: Final = _validated_client_id(client_id, role)
         self.id: Final[UUID] = uuid4()
-        # A plain attribute, like Client.status: CR 14 disables the login of a closed client.
-        self.is_active = True
+        self._is_active = True
+
+    @property
+    def is_active(self) -> bool:
+        """True until deactivate(): an inactive user can't log in and may operate nothing."""
+        return self._is_active
 
     def can_operate(self, account: Account) -> bool:
         """True if this user may act on the account: an admin on any, a customer on their own.
@@ -78,6 +82,14 @@ class User:
         can't pass the wrong ID.
         """
         return self.is_active and (self.role is Role.ADMIN or account.client_id == self.client_id)
+
+    def deactivate(self) -> None:
+        """Disable this login for good (a closed client's). Deactivating twice changes nothing.
+
+        Takes effect at once: the API re-reads the user on every request, so even a token that
+        has not expired yet stops working.
+        """
+        self._is_active = False
 
     # Neither repr nor str shows the hash: a hash in a log line still helps an offline attack.
     @override

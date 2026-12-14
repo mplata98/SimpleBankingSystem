@@ -17,9 +17,11 @@ from banking.api.errors import (
 from banking.api.schemas.problems import ErrorCode
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -60,12 +62,13 @@ API_ERRORS_PAGE: Final = Path(__file__).parents[2] / "docs" / "project" / "api-e
         (SameAccountTransferError(SOME_ID), 422, "same_account_transfer"),
         (InvalidUsernameError("must be 3 to 32 characters"), 422, "invalid_username"),
         (UsernameTakenError(), 409, "username_taken"),
-        (UserNotFoundError(SOME_ID), 401, "not_authenticated"),
         (AuthenticationError("Not authenticated"), 401, "not_authenticated"),
         (PermissionDeniedError(), 403, "forbidden"),
         (IdempotencyKeyReusedError(), 422, "idempotency_key_reused"),
         (IdempotencyKeyInUseError(), 409, "idempotency_key_in_use"),
         (TransactionNotFoundError(SOME_ID), 404, "transaction_not_found"),
+        (AccountNotEmptyError(SOME_ID, usd("1.00")), 409, "account_not_empty"),
+        (ClientClosedError(SOME_ID), 409, "client_closed"),
     ],
 )
 async def test_domain_error_maps_to_problem_response(
@@ -83,6 +86,23 @@ async def test_domain_error_maps_to_problem_response(
     assert body["detail"] == str(error)
     assert body["type"] == f"{PROBLEM_TYPE_PREFIX}{code}"
     assert "errors" not in body
+
+
+async def test_unhandled_user_not_found_returns_401_without_the_user_id(
+    app: FastAPI, api: httpx.AsyncClient
+) -> None:
+    # get_current_user and authenticate catch UserNotFoundError; this is the safety net if one
+    # ever escapes. Its message holds the user ID, which must never reach a client.
+    async def raise_error() -> None:  # a test-only route
+        raise UserNotFoundError(SOME_ID)
+
+    app.add_api_route("/test/raise", raise_error)
+
+    response = await api.get("/test/raise")
+
+    assert_problem(response, status=401, code="not_authenticated")
+    assert response.json()["detail"] == "Could not validate credentials"
+    assert str(SOME_ID) not in response.text
 
 
 @pytest.mark.parametrize("error_class", BankingError.__subclasses__())

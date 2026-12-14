@@ -17,6 +17,9 @@ type Clock = Callable[[], datetime]
 MAX_TITLE_LENGTH: Final = 140
 """Maximum length of a transfer title, counted after stripping surrounding whitespace."""
 
+CLOSING_PAYOUT_TITLE: Final = "Paid out externally"
+"""The title of every CLOSING_PAYOUT: the money left the bank (there is no real integration)."""
+
 
 def utc_now() -> datetime:
     """Return the current time as a timezone-aware UTC datetime (the default clock)."""
@@ -30,7 +33,7 @@ class TransactionType(StrEnum):
     WITHDRAWAL = "WITHDRAWAL"
     TRANSFER_IN = "TRANSFER_IN"
     TRANSFER_OUT = "TRANSFER_OUT"
-    CLOSING_PAYOUT = "CLOSING_PAYOUT"  # CR 14
+    CLOSING_PAYOUT = "CLOSING_PAYOUT"
 
 
 _CREDIT_TYPES: Final = frozenset({TransactionType.DEPOSIT, TransactionType.TRANSFER_IN})
@@ -60,7 +63,7 @@ class Transaction:
     performed_by: UUID  # the ID of the User who made the change (the logged-in user)
     id: UUID = field(default_factory=uuid4)
     transfer_id: UUID | None = None  # shared by a transfer's two entries
-    title: str | None = None  # a transfer's title
+    title: str | None = None  # a transfer's title, or a closing payout's note
 
     def __post_init__(self) -> None:
         """Check the timestamp, the one field that comes from injected code (the clock)."""

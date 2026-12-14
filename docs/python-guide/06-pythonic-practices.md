@@ -55,15 +55,38 @@ class Client:
     def set_status(self, status: ClientStatus) -> None:
         self._status = status
 
-# DO: plain public attribute (this is how `Client.status` works in client.py)
+# DO: plain public attribute, until a rule needs to guard it
 class Client:
     def __init__(self) -> None:
         self.status = ClientStatus.ACTIVE
 ```
 
-`Client.status` has no rules yet, so it is a plain attribute. When CR 14 adds `close()`, it can
-turn `status` into a read-only property, and every `client.status` read keeps working unchanged.
+This is how `Client.status` started (CR 02): it had no rules, so it was a plain attribute.
 Knowing when *not* to use a property is part of the lesson.
+
+Then CR 14 added `close()`, with a rule: a closed client stays closed. So `status` became a
+read-only property backed by `_status`, changed only by the domain verb, in
+[`src/banking/client.py`](../../src/banking/client.py) (trimmed):
+
+```python
+class Client:
+    __slots__ = ("_name", "_status", "id")
+
+    @property
+    def status(self) -> ClientStatus:
+        """ACTIVE, or CLOSED after close(). Changes only through close()."""
+        return self._status
+
+    def close(self) -> None:
+        self._require_active()               # ClientClosedError if it isn't ACTIVE
+        self._status = ClientStatus.CLOSED
+```
+
+**No reader changed.** Every `client.status` in the code base, the API schemas and the tests
+kept working as it was. The only code that broke was code that *wrote* the attribute, and mypy
+listed every such place (`Property "status" defined in "Client" is read-only`). In Java, going
+from a public field to a getter changes every caller. `Account.status` (with `close()`) and
+`User.is_active` (with `deactivate()`) made the same move in the same CR.
 
 **DO** use a read-only property when a value has an invariant and must only change through
 controlled methods. This is how `Client.name` works in
@@ -179,9 +202,9 @@ object*: two `Money(Decimal("10.00"), Currency.USD)` are the same value, so the 
 `__eq__` is exactly right (a Java `record`). `Client` ([`client.py`](../../src/banking/client.py))
 is an *entity*: two clients called "Ann Smith" are different people, and a client stays the same
 client after a rename. A generated `__eq__` comparing names would be wrong, so `Client` is a plain
-class that keeps `object`'s identity equality. It declares `__slots__ = ("_name", "id", "status")`
-by hand, which fixes the attribute set like a dataclass's `slots=True`; the property name `name`
-must not also appear in `__slots__`, or class creation fails.
+class that keeps `object`'s identity equality. It declares `__slots__ = ("_name", "_status", "id")`
+by hand, which fixes the attribute set like a dataclass's `slots=True`; the property names
+`name` and `status` must not also appear in `__slots__`, or class creation fails.
 
 **Read models: frozen dataclasses with derived properties.** [`Statement`](../../src/banking/statement.py)
 (CR 08) is a snapshot of facts, so it is a frozen, slotted, `kw_only` dataclass, like a Java

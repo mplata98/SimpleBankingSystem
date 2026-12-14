@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
-from banking.account import AccountStatus
+from banking.account import Account
 from banking.api.errors import PROBLEM_JSON, PROBLEM_TYPE_PREFIX
 from banking.api.security import create_access_token, hash_password
 from banking.api.settings import Settings
@@ -21,7 +21,6 @@ from banking.bank import Bank
 from banking.client import Client
 from banking.in_memory import InMemoryUnitOfWork
 from banking.money import Currency, Money
-from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import User
 
 FIXED_TIME: Final = datetime(2026, 1, 15, 9, 30, tzinfo=UTC)
@@ -86,12 +85,20 @@ def assert_problem(response: httpx.Response, *, status: int, code: str) -> None:
     assert body["detail"]
 
 
-async def close_in_storage(new_uow: UnitOfWorkFactory, account_id: UUID) -> None:
-    """Close the stored account directly: status is a plain attribute until CR 14 adds close()."""
-    async with new_uow() as uow:
-        stored = await uow.accounts.get(account_id)
-        stored.status = AccountStatus.CLOSED
-        await uow.accounts.update(stored)
+async def close_client_of(bank: Bank, account: Account) -> None:
+    """Close the account the real way: closing its client pays the balance out first.
+
+    The account ends CLOSED at 0.00, with a CLOSING_PAYOUT after its opening deposit.
+    """
+    await bank.close_client(account.client_id, performed_by=TEST_USER_ID)
+
+
+def keep_active(user: User) -> None:
+    """Leave the user as created (active): the "do nothing" arrangement next to User.deactivate.
+
+    Tests that need an active and an inactive user parametrize the arrangement (a callable)
+    rather than a flag, so no `if` enters the test.
+    """
 
 
 async def add_client(bank: Bank, name: str, *, username: str | None = None) -> Client:

@@ -6,6 +6,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from banking.account import Account
 from banking.api.schemas.clients import ClientCreate
 from banking.audit import AuditAction
 from banking.bank import Bank
@@ -391,3 +392,104 @@ async def test_open_account_records_the_logged_in_admin(
     assert opened.action is AuditAction.ACCOUNT_OPENED
     assert opened.target_id == UUID(response.json()["id"])
     assert opened.performed_by == admin.id
+
+
+# Closing a client (CR 14): pays out and closes every account, disables the login.
+
+
+async def test_close_client_returns_200_with_the_closed_client(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    response = await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": str(opened_account.client_id),
+        "name": "Ann Smith",
+        "status": "CLOSED",
+    }
+
+
+async def test_close_client_pays_out_and_closes_its_accounts(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    statement = (await api.get(f"/api/v1/accounts/{opened_account.id}/statement")).json()
+    assert statement["account"]["status"] == "CLOSED"
+    assert statement["closing_balance"] == {"amount": "0.00", "currency": "USD"}
+    payout = statement["transactions"][-1]
+    assert payout["type"] == "CLOSING_PAYOUT"
+    assert payout["amount"] == {"amount": "100.00", "currency": "USD"}
+    assert payout["title"] == "Paid out externally"
+
+
+async def test_close_unknown_client_returns_404_client_not_found(api: httpx.AsyncClient) -> None:
+    response = await api.post(f"/api/v1/clients/{UNKNOWN_ID}/close")
+
+    assert_problem(response, status=404, code="client_not_found")
+
+
+async def test_close_closed_client_returns_409_client_closed(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    response = await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    assert_problem(response, status=409, code="client_closed")
+    assert response.json()["detail"] == f"Client {opened_account.client_id} is closed"
+
+
+async def test_rename_closed_client_returns_409_client_closed(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    response = await api.patch(
+        f"/api/v1/clients/{opened_account.client_id}", json={"name": "Ann Jones"}
+    )
+
+    assert_problem(response, status=409, code="client_closed")
+
+
+async def test_open_account_for_closed_client_returns_409_client_closed(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    response = await api.post(
+        f"/api/v1/clients/{opened_account.client_id}/accounts", json={"currency": "USD"}
+    )
+
+    assert_problem(response, status=409, code="client_closed")
+
+
+async def test_admin_reads_closed_client_account_and_statement(
+    api: httpx.AsyncClient, opened_account: Account
+) -> None:
+    client_id = opened_account.client_id
+    await api.post(f"/api/v1/clients/{client_id}/close")
+
+    client = await api.get(f"/api/v1/clients/{client_id}")
+    account = await api.get(f"/api/v1/accounts/{opened_account.id}")
+    statement = await api.get(f"/api/v1/accounts/{opened_account.id}/statement")
+    balances = await api.get("/api/v1/admin/balances")
+
+    assert client.json()["status"] == "CLOSED"
+    assert account.json()["status"] == "CLOSED"
+    assert statement.status_code == balances.status_code == 200
+    assert [t["type"] for t in statement.json()["transactions"]] == ["DEPOSIT", "CLOSING_PAYOUT"]
+
+
+async def test_close_client_records_the_logged_in_admin(
+    api: httpx.AsyncClient, bank: Bank, admin: User, opened_account: Account
+) -> None:
+    await api.post(f"/api/v1/clients/{opened_account.client_id}/close")
+
+    client_closed, account_closed, *_ = (await bank.audit_log()).entries
+    assert client_closed.action is AuditAction.CLIENT_CLOSED
+    assert client_closed.target_id == opened_account.client_id
+    assert client_closed.performed_by == admin.id
+    assert account_closed.action is AuditAction.ACCOUNT_CLOSED
+    assert account_closed.performed_by == admin.id

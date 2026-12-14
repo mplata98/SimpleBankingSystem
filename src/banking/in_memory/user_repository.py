@@ -63,6 +63,26 @@ class InMemoryUserRepository:
             raise UserNotFoundError()  # the username stays out of the message
         return copy.deepcopy(found)
 
+    async def update(self, user: User) -> None:
+        """Stage the user's new state (replaces the stored one).
+
+        Raises:
+            TypeError: If user is not a User.
+            UserNotFoundError: If no user has this ID.
+        """
+        if not isinstance(user, User):
+            raise TypeError(f"user must be a User, not {type(user).__name__}")
+        if user.id not in self._view:
+            raise UserNotFoundError(user.id)
+        # No username check: username is Final, so an update can't change it.
+        self._view[user.id] = copy.deepcopy(user)
+
+    async def get_by_client(self, client_id: UUID) -> User | None:
+        """Return a copy of the client's customer login, or None if the client has none."""
+        # O(n), like get_by_username: fine in memory (a database would index client_id).
+        found = next((user for user in self._view.values() if user.client_id == client_id), None)
+        return None if found is None else copy.deepcopy(found)
+
     @override
     def __repr__(self) -> str:
         # Counts, never contents: usernames are personal data, and reprs end up in logs.

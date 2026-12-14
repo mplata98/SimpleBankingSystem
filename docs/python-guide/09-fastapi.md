@@ -613,6 +613,24 @@ router = APIRouter(prefix="/clients", tags=["clients"], dependencies=[Depends(re
 routes a later CR adds, so a new admin route can't forget the check. In Spring Security terms,
 it is `requestMatchers("/clients/**").hasRole("ADMIN")`.
 
+**One admin route on a router open to customers.** The `/accounts` router is for every
+logged-in user, but closing an account (CR 14) is for admins only. Putting `require_admin` on
+the router would lock customers out of their own accounts, so the one route asks for the admin
+itself, in [`routes/accounts.py`](../../src/banking/api/routes/accounts.py):
+
+```python
+@router.post("/{account_id}/close", responses=problem_responses(ErrorCode.FORBIDDEN, ...))
+async def close_account(account_id: UUID, bank: BankDep, admin: AdminDep) -> AccountOut:
+    account = await bank.close_account(account_id, performed_by=admin.id)
+    return AccountOut.from_domain(account)
+```
+
+`AdminDep` both checks the role and hands the route the admin, whose ID is recorded as
+`performed_by`. Because dependencies run before the path is validated (below), a customer who
+sends `/accounts/not-a-uuid/close` still gets a 403, not a 422; a test pins that too. List
+`ErrorCode.FORBIDDEN` in the route's `responses=`, since the router's own responses don't
+mention it.
+
 ### Ownership: "not yours" is "not found"
 
 A customer may use only their own accounts. Another customer's account gives **404

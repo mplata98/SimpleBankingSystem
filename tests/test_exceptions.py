@@ -7,9 +7,11 @@ import pytest
 
 from banking.exceptions import (
     AccountClosedError,
+    AccountNotEmptyError,
     AccountNotFoundError,
     AuthenticationError,
     BankingError,
+    ClientClosedError,
     ClientNotFoundError,
     CurrencyMismatchError,
     IdempotencyKeyInUseError,
@@ -48,6 +50,8 @@ from banking.money import Currency, Money
         IdempotencyKeyReusedError,
         IdempotencyKeyInUseError,
         TransactionNotFoundError,
+        AccountNotEmptyError,
+        ClientClosedError,
     ],
     ids=[
         "invalid_amount",
@@ -67,6 +71,8 @@ from banking.money import Currency, Money
         "idempotency_key_reused",
         "idempotency_key_in_use",
         "transaction_not_found",
+        "account_not_empty",
+        "client_closed",
     ],
 )
 def test_banking_errors_derive_from_banking_error(error_type: type[Exception]) -> None:
@@ -223,3 +229,25 @@ def test_transaction_not_found_error_message_names_transaction_id() -> None:
 
     assert str(error) == f"Transaction {transaction_id} not found"
     assert error.transaction_id == transaction_id
+
+
+def test_account_not_empty_error_message_names_account_id_and_balance() -> None:
+    account_id = uuid4()
+    balance = Money(Decimal("12.50"), Currency.USD)
+
+    error = AccountNotEmptyError(account_id, balance)
+
+    assert str(error) == (
+        f"Account {account_id} still holds 12.50 USD; only an empty account can be closed"
+    )
+    assert error.account_id == account_id
+    assert error.balance == balance
+
+
+def test_client_closed_error_message_names_client_id() -> None:
+    client_id = uuid4()
+
+    error = ClientClosedError(client_id)
+
+    assert str(error) == f"Client {client_id} is closed"
+    assert error.client_id == client_id

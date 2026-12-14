@@ -5,7 +5,8 @@
 > accounts), CR 06 (deposits and withdrawals), CR 07 (transfers), CR 08 (statements and
 > reports), CR 09 (API foundation, errors and client endpoints), CR 10 (API for money
 > operations, statements and reports), CR 11 (authentication and roles), CR 12 (idempotency
-> keys) and CR 13 (admin audit log) are implemented; the rest is planned.
+> keys), CR 13 (admin audit log) and CR 14 (closing accounts and clients) are implemented; the
+> rest is planned.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -141,8 +142,15 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
     must not be empty`), **never the name itself**: names are personal data, and messages end up
     in logs. A failed `rename()` keeps the old name.
   - **`status`** is a `ClientStatus` `StrEnum`: `ACTIVE` (the default) or `CLOSED`. `ANONYMISED`
-    comes with CR 15. It is a plain attribute for now; CR 14 can turn it into a read-only
-    property when it adds `close()`, without changing any reader.
+    comes with CR 15. It is a read-only `@property` backed by `_status` (CR 14; a plain attribute
+    before, and no reader changed when it became a property), and changes only through
+    **`close()`**, which raises `ClientClosedError` unless the client is `ACTIVE`. There is no
+    reopening.
+  - **A closed client is frozen (CR 14):** `rename()` raises `ClientClosedError` (checked before
+    the name), and `Account.open` refuses it. Both use "not `ACTIVE`", so an `ANONYMISED` client
+    (CR 15) is refused too. `Client` holds no money and doesn't know its accounts, so
+    `close()` checks only the client itself; `Bank.close_client` pays out and closes the
+    accounts.
 - **Account:** one currency. A client may have several accounts, including several in the same
   currency. `balance` is a read-only `@property`. `deposit()`, `withdraw()` and `transfer_to()`
   change it and **return** the `Transaction`(s). They don't store history. Details (implemented
@@ -150,8 +158,17 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - **A plain class with `__slots__`**, an entity like `Client` (identity equality). `id` (a
     `uuid4`), `client_id` and `currency` are `Final`. There is no history attribute, and
     `__slots__` makes that structural.
-  - **`status`** is an `AccountStatus` `StrEnum` (`OPEN`, `CLOSED`), a plain attribute until
-    CR 14 adds `close()`.
+  - **`status`** is an `AccountStatus` `StrEnum` (`OPEN`, `CLOSED`), a read-only `@property`
+    backed by `_status` since CR 14, changed only by **`close()`**: `AccountClosedError` if it is
+    already closed, then `AccountNotEmptyError` unless the balance is exactly zero
+    (`Decimal` compares by value, so `0.00 == 0`). The history stays in the ledger.
+  - **`pay_out(*, client, performed_by, clock)`** (CR 14) returns a `CLOSING_PAYOUT` of the
+    whole balance, titled `CLOSING_PAYOUT_TITLE` ("Paid out externally": the money leaves the
+    bank, there is no real payment integration), and sets the balance to zero. It runs the
+    balance through the usual `_check_operation` and `_record`, so the check order and "build
+    first, assign last" apply unchanged, and a zero balance fails `require_positive`
+    (`InvalidAmountError`: a payout of nothing is not a payout). It doesn't close the account;
+    `close()` does. A `CLOSING_PAYOUT` is a debit, so the ledger invariant holds.
   - **The owning `Client` is passed to each operation** (`client=`), because the transaction
     snapshots the client's current name and the account knows only `client_id`. The account checks
     `client.id == self.client_id` and raises `ValueError` otherwise (a programming error in the
@@ -164,8 +181,8 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   - **Build first, assign last:** every check, and building the `Transaction` (including calling
     the clock), happens before the balance changes, so any failure leaves the account unchanged
     with nothing to roll back. The private `_entry()` builds a ledger entry without changing
-    anything; `_record()` (deposit, withdraw) and `transfer_to()` are the only code that writes
-    the balance, always as the last step.
+    anything; `_record()` (deposit, withdraw, pay_out) and `transfer_to()` are the only code that
+    writes the balance, always as the last step.
   - **`transfer_to(receiver, money, *, client, receiver_client, performed_by, title=None,
     clock)`** returns `(outgoing, incoming)`. Check order: receiver type (`TypeError`), same
     account (`SameAccountTransferError`), title, then the sender's usual checks (money type,
@@ -252,12 +269,16 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   `ClientBalances` rejects another client's account (`ValueError`). `totals` is a
   `dict[Currency, Money]` of the currencies held (an account at 0.00 counts), in `Currency`
   declaration order, built with `defaultdict(Decimal)`; there is no grand total (no exchange).
-  Closed clients and accounts (CR 14) will be included too.
+  Closed clients and accounts (CR 14) are included, at 0.00.
 - **User** (CR 11, `user.py`): a login. Details:
   - **A plain class with `__slots__`**, an entity like `Client`. `id`, `username`,
-    `password_hash`, `role` and `client_id` are `Final`; `is_active` is a plain attribute (CR 14
-    disables the login of a closed client). Every constructor argument is keyword-only:
-    `username` and `password_hash` are both `str` at runtime and easy to swap.
+    `password_hash`, `role` and `client_id` are `Final`; `is_active` is a read-only `@property`
+    (CR 14), changed only by **`deactivate()`**, which is one-way and idempotent (deactivating
+    twice changes nothing; unlike a second `close()`, there is no request it could reject).
+    `Bank.close_client` disables a closed client's login. The login is kept, not deleted, so a
+    closed client's **username stays taken** until CR 15 deletes the login. Every constructor
+    argument is keyword-only: `username` and `password_hash` are both `str` at runtime and easy
+    to swap.
   - **`role`** is a `Role` `StrEnum`, `ADMIN` or `CUSTOMER`. A customer must have a `client_id`
     and an admin must not (`ValueError`).
   - **Usernames:** 3 to 32 ASCII characters from `A-Z a-z 0-9 . _ -`, starting with a letter or
@@ -347,8 +368,8 @@ Details (implemented in `bank.py`, CR 05):
   `statement` call it right after their lookup; the money methods call it inside
   `_require_accessible` before any lock (see [Concurrency](#concurrency)). `Bank` never checks
   *roles* for its admin methods (`create_client`, `rename_client`, `open_account`,
-  `list_clients`, `get_client`, `balances_report`, `audit_log`): the API guards their endpoints
-  with `require_admin`.
+  `close_account`, `close_client`, `list_clients`, `get_client`, `balances_report`,
+  `audit_log`): the API guards their endpoints with `require_admin`.
 - **Users (CR 11).** `create_client(name, *, username, password_hash, performed_by)` builds the
   `Client` (`performed_by`'s type checked first, then the name) and its customer `User`, and stores both in **one** unit of work: a taken
   username (`UsernameTakenError`) stores no client either. `create_admin(username,
@@ -359,11 +380,28 @@ Details (implemented in `bank.py`, CR 05):
   `asyncio.Lock`) around its unit of work including the commit: unique usernames are a
   read-check-write across the whole user store, and a lock protects an invariant, not one
   method, so every writer takes it.
-- **`open_account` and `rename_client` take no lock.** Opening an account creates a new account
-  no other task can reference yet. A rename changes a client, not an account, and a deposit only
-  *reads* the client (for the name snapshot), so a rename racing a deposit gives it either the old
-  or the new name, both correct at that moment. The locks of `deposit` / `withdraw` are under
-  [Concurrency](#concurrency).
+- **`open_account` and `rename_client` take the client's lock (CR 14)**, after an existence
+  check (`_require_client_exists`) that runs before the lock, and the lock encloses the commit.
+  Without it, a rename racing `close_client` would write back the whole client it read, status
+  `ACTIVE` included, and an account opened while the client is being closed would stay open
+  under a closed client. A rename still takes no *account* lock: a deposit only *reads* the
+  client (for the name snapshot), so a rename racing a deposit gives it either the old or the
+  new name, both correct at that moment. All locks are under [Concurrency](#concurrency).
+- **Closing (CR 14).** `close_account(account_id, *, performed_by)` closes an empty account
+  under its lock (an existence check first), with one `ACCOUNT_CLOSED` audit entry
+  (`{"client_id": ...}`), and returns it. `close_client(client_id, *, performed_by)` takes the
+  client's lock and every account lock, then in **one** unit of work closes the client
+  (`ClientClosedError` if it already is), deactivates its login, and for each open account
+  appends a `CLOSING_PAYOUT` if it holds money and closes it; accounts closed earlier are
+  skipped, and an empty one gets no zero-amount payout. One `ACCOUNT_CLOSED` entry per account
+  it closes and one `CLIENT_CLOSED` (`{"user_id": <the disabled login's ID>}`) go into the same
+  unit of work, after the writes; no amounts (the payouts are ledger entries with
+  `performed_by`). Check order: ID guards, unknown client, the locks, then `ClientClosedError`,
+  *then* the login lookup, so an already closed (or CR 15 anonymised, login-less) client is a
+  409. A client without a login under an active client is a broken invariant, so
+  `close_client` raises `RuntimeError` (a 500), never the 401-mapped `UserNotFoundError`:
+  `UserRepository.get_by_client` returns `None` rather than raising. Closing the last account
+  doesn't close the client.
 - **Reads (CR 08):** `statement` and `balances_report` each read everything in **one** unit of
   work and take **no lock**. A reader can't see half an operation, because a commit is a few
   `dict.update` calls with no `await`. Strictly, the in-memory unit of work reads committed data
@@ -428,7 +466,10 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   CR 06's per-account lock prevents that lost update: it encloses the whole block, including
   its exit.
 - **Users (CR 11):** `UserRepository` has `add`, `get` and `get_by_username` (an exact match;
-  `Bank` lowercases), and no `update` yet (CR 14 adds it). `add` raises `UsernameTakenError` if
+  `Bank` lowercases), and since CR 14 `update(user)` (`UserNotFoundError` for an unknown ID; no
+  username check, because `username` is `Final`) and `get_by_client(client_id)`, which returns
+  the client's login or `None` (from CR 15 an anonymised client has none, which is normal, and
+  `UserNotFoundError` means 401 at the API). `add` raises `UsernameTakenError` if
   another user, committed or staged in the same block, has the username; the check scans every
   user (O(n), fine in memory; a database would use a unique index). Users are deep-copied like
   clients.
@@ -470,6 +511,10 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   different accounts run concurrently (interleaved on one event loop, not in parallel: see
   [08-async.md §1](../python-guide/08-async.md#1-the-mental-model)).
 - **Transfers take both locks in sorted account-ID order**, which prevents deadlocks.
+- **One `asyncio.Lock` per client (CR 14)** for the writes that change a client or the set of
+  its accounts: `rename_client`, `open_account`, `close_client`. **The global lock order: a
+  client's lock first, then account locks in sorted ID order; never a client lock while
+  holding an account lock.**
 - Validation happens before any change, and the Unit of Work guarantees all-or-nothing.
 - **Single server instance only** (owner's decision): in-memory locks don't work across processes.
   Multi-instance safety would need database-level locking and is out of scope.
@@ -497,9 +542,15 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   database at snapshot isolation (`REPEATABLE READ`), the snapshot starts at the first read,
   *before* the lock wait, so the locked section would read a stale balance: a lost update. So the
   shape is a short read-only unit, then the lock, then a fresh unit inside it. This check-then-act
-  is only safe because the facts it checks can never become false: accounts are never deleted (CR
-  14 closes, CR 15 anonymises, both keep the ID), and an account's `client_id` is `Final`, so its
-  owner never changes. The lookups inside the locked block stay: they load the copies that get
+  is safe because what it checks either never changes or, when it changes, makes the locked
+  section fail anyway. Accounts are never deleted (CR 14 closes, CR 15 anonymises, both keep
+  the ID), and an account's `client_id` is `Final`, so its owner never changes. The actor's
+  `is_active` *can* become false since CR 14, but only through `close_client`, which closes
+  **every account of that login's client in the same commit, under those accounts' locks**: a
+  customer operation that passed the check before the close then meets a closed account inside
+  the lock (`AccountClosedError`), so no money moves after the close. **Any future deactivation
+  that doesn't close the accounts (for example disabling an admin) must re-check the actor
+  under the lock.** The lookups inside the locked block stay: they load the copies that get
   changed.
 - **The lock encloses the commit.** One `async with (self._lock_for(account_id), self._new_uow() as uow):`.
   Managers are exited in reverse order, so the unit of work commits before the lock is released;
@@ -533,6 +584,35 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   uses the same one; `UUID`s are orderable, so `sorted()` is the whole implementation.
 - **All four writes in one unit of work.** Both balance updates and both ledger entries are
   staged in one block and applied in one commit, so a failure at any of them stores nothing.
+- **The client locks (CR 14).** `self._client_locks`, a second `defaultdict(asyncio.Lock)`
+  read through `_client_lock_for(client_id)`, separate from the account locks so the two kinds
+  of ID never share a lock and "no account lock left behind" stays checkable. `rename_client`,
+  `open_account` and `close_client` each check the client exists (`_require_client_exists`, its
+  own read-only unit of work) before taking it, so an unknown ID never creates a lock. One
+  lock per client fixes three races at once: a rename writing back `ACTIVE` over a close, an
+  account opened during a close, and `close_client`'s own list of accounts, which must not grow
+  between reading it and locking every account in it. The account locks can't do that: they
+  protect a balance, and a new account has no lock to wait on yet.
+- **Why the order "client lock, then account locks" can't deadlock.** Money operations take
+  only account locks and never a client lock, so a task waiting for a client lock holds no
+  account lock, and no cycle can form. `_users_lock` is only ever taken alone, and the
+  idempotency claim never waits. Deactivating a login takes no `_users_lock`: that lock
+  protects unique usernames, and a deactivation changes no username; the client's lock already
+  serialises the one write to an existing user.
+- **`close_client`: a variable number of locks with `AsyncExitStack`.** A client has 0 to n
+  accounts, so the locks can't be listed in one `async with (...)`.
+  `contextlib.AsyncExitStack.enter_async_context()` enters one manager at a time and registers
+  its exit the moment the enter succeeds; leaving the `async with stack` block exits them all
+  in reverse order, also when an error or a cancellation interrupts it halfway (only what was
+  entered is unwound). Entered: the client lock, the account locks in sorted ID order, the
+  unit of work last, so every lock encloses the commit. **Three units of work, on purpose:**
+  the existence check (before any lock), the account-ID read (`_account_ids_of`, under the
+  client lock, before the account locks), and the write (under every lock). Reading the IDs
+  inside the final unit would wait for the account locks *inside* it, and with a database its
+  snapshot would predate the wait. The ID list stays valid across units because the client
+  lock stops new accounts, accounts are never deleted, and `client_id` is `Final`; the final
+  loop reads accounts by the *locked* IDs, so it only ever changes an account whose lock it
+  holds.
 - **The users lock (CR 11).** `create_client` and `create_admin` both hold `self._users_lock`
   around their unit of work, including the commit, so two concurrent creations of the same
   username can't both pass the uniqueness check. User creation is rare, so serialising it costs
@@ -664,6 +744,30 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   data** (only IDs and codes), so a hard close has nothing to erase from it; a `CLIENT_CREATED`
   entry's `user_id` then points at a deleted login, which is intended.
 
+Details (implemented, CR 14):
+
+- **Endpoints:** `POST /api/v1/accounts/{account_id}/close` and
+  `POST /api/v1/clients/{client_id}/close`, both admin only, both `200 OK` with the closed
+  resource (`AccountOut` / `ClientOut`, status `CLOSED`): nothing is created (not 201), and the
+  new status is worth showing (not 204). The payouts are in each account's statement. The
+  `/accounts` router is open to customers, so the close route takes `AdminDep` itself; FastAPI
+  resolves it before the path parameter, so a customer gets 403, never 422.
+- **Errors:** an account with money is `409 account_not_empty`; closing a closed account is the
+  existing `409 account_closed` (the same state); a closed client is `409 client_closed`,
+  also for a rename or a new account. There is no reopening.
+- **A closed client's login** behaves like any inactive user (CR 11): the login form gives the
+  usual `Incorrect username or password` (the password is still verified first), and a token
+  issued earlier is rejected on its next request, because every request re-reads the user. No
+  separate "your account is closed" message: whoever holds the password would learn the
+  client's state.
+- **Readable:** `GET /clients/{id}`, `GET /accounts/{id}`, the statement and the balances report
+  include closed clients and accounts.
+- **A keyed retry after the close still replays (CR 12).** A retry with the same
+  `Idempotency-Key` of a deposit, withdrawal or transfer that succeeded *before* the close
+  returns the original transaction (no money moves): the replay is checked before the domain
+  checks, and the request did succeed. Any new operation gets `409 account_closed`.
+- **No `Idempotency-Key` on the close endpoints:** a repeated close is simply a 409.
+
 ## HTTP API (FastAPI)
 
 Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastapi.md)):
@@ -789,7 +893,7 @@ status's standard meaning next to what each of our codes means. Mapping happens 
 | 403 | customer calling an admin endpoint | `forbidden` |
 | 404 | not found, **or not yours** | `client_not_found`, `account_not_found`, `route_not_found`, `transaction_not_found` (no endpoint today) |
 | 405 | wrong HTTP method for an existing path | `method_not_allowed` |
-| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `idempotency_key_in_use`, `account_not_empty`, `client_not_closed` |
+| 409 | conflicts with current state | `insufficient_funds`, `account_closed`, `username_taken`, `idempotency_key_in_use`, `account_not_empty`, `client_closed`, `client_not_closed` (CR 15) |
 | 422 | invalid input | `invalid_amount`, `currency_mismatch`, `invalid_client_name`, `invalid_username`, `same_account_transfer`, `invalid_transfer_title`, `idempotency_key_reused`, `validation_error` (request validation) |
 | 500 | unexpected bug (details only in the server log) | `internal_error` |
 | other | any other framework HTTP error, keeping its status | `http_error` |
@@ -818,7 +922,10 @@ BankingError
 ├── IdempotencyKeyReusedError  # key already used for a different request: 422 (CR 12)
 ├── IdempotencyKeyInUseError   # a request with the key is still running: 409 (CR 12)
 ├── TransactionNotFoundError   # unknown ledger entry ID: 404, no endpoint today (CR 12)
-└── (closing-related errors)   # account not empty, client not closed, already closed
+├── AccountNotEmptyError       # closing an account that still holds money: 409 (CR 14)
+├── ClientClosedError          # closing, renaming or opening an account for a closed client:
+│                              #   409 (CR 14; a closed account reuses AccountClosedError)
+└── (hard-close errors)        # client not closed (CR 15)
 ```
 
 ## Roadmap
@@ -871,6 +978,12 @@ a separate Django project) is also out of scope for now.
 | Only successful operations remembered (CR 12) | A failure changed nothing, so re-running it is safe; storing errors would need a write outside the discarded unit of work. |
 | Record holds the transaction ID and a digest, not the response (CR 12) | No personal data in a store that is never purged; the ledger stays the one source of truth, and a replay is byte-identical. |
 | Soft close; hard close anonymises | Financial records are never deleted; personal data can be. |
+| Close rules in the domain, orchestration in `Bank` (CR 14) | "Only an empty account closes" and "closed twice is an error" are facts about one object (`Account.close`, `Client.close`); paying out, closing every account and disabling the login atomically spans four records, so `Bank.close_client` does it in one unit of work. |
+| A `CLOSING_PAYOUT` titled "Paid out externally", not a `WITHDRAWAL` (CR 14) | The ledger says *why* money left; the title shows it in statements and the API with no schema change. |
+| A per-client lock, taken before any account lock (CR 14) | Serialises rename, open account and close for one client; one global order (client, then sorted accounts) keeps it deadlock-free. |
+| `AsyncExitStack` for `close_client`'s locks (CR 14) | A variable number of locks, unwound exactly in reverse, also on errors and cancellation. |
+| `status` / `is_active` as read-only properties (CR 14) | Changed only by domain verbs (`close()`, `deactivate()`); turning the attributes into properties changed no reader. |
+| A fixed 401 detail for an escaped `UserNotFoundError` (CR 14) | A 401 never carries an internal user ID. |
 | Admin audit log | Records who did which admin action. |
 | Audit entry staged in the action's own unit of work (CR 13) | The action and its entry are stored together or not at all; logging in a second block, a decorator or a middleware would leave a gap. |
 | No personal data in audit `details` (CR 13) | The log stays strictly append-only, and a hard close has nothing to erase from it; it still says who did what, to which ID, and when. |

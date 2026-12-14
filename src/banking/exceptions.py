@@ -66,6 +66,17 @@ class AccountClosedError(BankingError):
         self.account_id = account_id
 
 
+class AccountNotEmptyError(BankingError):
+    """An account that still holds money was to be closed (409)."""
+
+    def __init__(self, account_id: UUID, balance: "Money") -> None:
+        super().__init__(
+            f"Account {account_id} still holds {balance}; only an empty account can be closed"
+        )
+        self.account_id = account_id
+        self.balance = balance
+
+
 class SameAccountTransferError(BankingError):
     """A transfer named the same account as sender and receiver."""
 
@@ -101,6 +112,14 @@ class AccountNotFoundError(BankingError):
     def __init__(self, account_id: UUID) -> None:
         super().__init__(f"Account {account_id} not found")
         self.account_id = account_id
+
+
+class ClientClosedError(BankingError):
+    """The client is closed: it can't be closed again, renamed, or get a new account (409)."""
+
+    def __init__(self, client_id: UUID) -> None:
+        super().__init__(f"Client {client_id} is closed")
+        self.client_id = client_id
 
 
 # Users and logins (CR 11). No message holds a username: usernames are personal data too.
