@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from banking.api.security import Password
 from banking.exceptions import InvalidUsernameError
+from banking.sqlite import require_sqlite_url
 from banking.user import normalize_username
 
 MIN_SECRET_KEY_LENGTH: Final = 32
@@ -24,7 +25,8 @@ class Settings(BaseSettings):
     Variables: BANKING_JWT_SECRET_KEY (required, at least 32 characters),
     BANKING_ADMIN_USERNAME (default "admin"; the username rules, stored in lower case),
     BANKING_ADMIN_PASSWORD (required, 15 to 128 characters), BANKING_ACCESS_TOKEN_MINUTES
-    (default 30, from 1 to 1440).
+    (default 30, from 1 to 1440), BANKING_DATABASE_URL (optional: unset keeps the data in
+    memory; a ``sqlite+aiosqlite:///path/to/bank.db`` URL keeps it in that SQLite file).
     """
 
     model_config = SettingsConfigDict(
@@ -42,6 +44,9 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password: Password
     access_token_minutes: int = Field(default=30, ge=1, le=1440)
+    # One optional setting chooses the backend: a second BANKING_STORAGE=memory|sqlite would
+    # allow a contradictory pair (sqlite without a URL, memory with one).
+    database_url: str | None = None
 
     @field_validator("jwt_secret_key")
     @classmethod
@@ -64,6 +69,17 @@ class Settings(BaseSettings):
         except InvalidUsernameError as error:
             # Pydantic turns a ValueError into a field error; the reason never contains the name.
             raise ValueError(error.reason) from None
+
+    @field_validator("database_url")
+    @classmethod
+    def check_database_url(cls, value: str | None) -> str | None:
+        """Accept None (in memory) or a sqlite+aiosqlite URL of a database file.
+
+        Checked here, so a bad value stops startup with a ValidationError naming database_url.
+        The reason never contains the URL, which for another driver could hold a password.
+        """
+        # require_sqlite_url raises ValueError, which pydantic turns into a field error.
+        return None if value is None else require_sqlite_url(value)
 
     @property
     def access_token_lifetime(self) -> timedelta:

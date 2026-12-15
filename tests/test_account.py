@@ -549,6 +549,107 @@ def test_balance_equals_sum_of_transactions(client: Client) -> None:
     assert total == account.balance == ZERO_USD
 
 
+# ---------- Given ID and restore (CR 16: rebuilding a stored account) ----------
+
+ACCOUNT_ID = UUID("55555555-5555-4555-8555-555555555555")
+
+
+def test_account_with_given_id_keeps_it(client: Client) -> None:
+    account = Account(client.id, Currency.USD, id=ACCOUNT_ID)
+
+    assert account.id == ACCOUNT_ID
+
+
+def test_account_with_non_uuid_id_raises_type_error(client: Client) -> None:
+    with pytest.raises(TypeError, match=re.escape("Account id must be a UUID or None, not str")):
+        Account(client.id, Currency.USD, id=str(ACCOUNT_ID))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("balance", "status"),
+    [
+        (usd("100.00"), AccountStatus.OPEN),
+        (usd("0.00"), AccountStatus.CLOSED),
+    ],
+    ids=["open-with-money", "closed-and-empty"],
+)
+def test_account_restore_keeps_balance_and_status(
+    client: Client, balance: Money, status: AccountStatus
+) -> None:
+    restored = Account.restore(
+        id=ACCOUNT_ID, client_id=client.id, currency=Currency.USD, balance=balance, status=status
+    )
+
+    assert restored.id == ACCOUNT_ID
+    assert restored.client_id == client.id
+    assert restored.currency is Currency.USD
+    assert restored.balance == balance
+    assert restored.balance.amount.as_tuple() == balance.amount.as_tuple()  # the exponent too
+    assert restored.status is status
+
+
+@pytest.mark.parametrize(
+    ("balance", "status", "message"),
+    [
+        (
+            Money(Decimal("10.00"), Currency.EUR),
+            AccountStatus.OPEN,
+            "Account balance must be in USD, not EUR",
+        ),
+        (usd("-0.01"), AccountStatus.OPEN, "Account balance must not be negative"),
+        (usd("0.01"), AccountStatus.CLOSED, "A CLOSED account must hold no money"),
+    ],
+    ids=["other-currency", "negative", "closed-with-money"],
+)
+def test_account_restore_rejects_impossible_state(
+    client: Client, balance: Money, status: AccountStatus, message: str
+) -> None:
+    # A stored row is input like any other: no Account method can reach these states.
+    with pytest.raises(ValueError, match=re.escape(message)):
+        Account.restore(
+            id=ACCOUNT_ID,
+            client_id=client.id,
+            currency=Currency.USD,
+            balance=balance,
+            status=status,
+        )
+
+
+@pytest.mark.parametrize(
+    ("account_id", "balance", "status", "message"),
+    [
+        (str(ACCOUNT_ID), usd("1.00"), AccountStatus.OPEN, "Account id must be a UUID, not str"),
+        (ACCOUNT_ID, "1.00", AccountStatus.OPEN, "Account balance must be Money, not str"),
+        (ACCOUNT_ID, usd("1.00"), "OPEN", "Account status must be an AccountStatus, not str"),
+    ],
+    ids=["str-id", "str-balance", "str-status"],
+)
+def test_account_restore_with_wrong_types_raises_type_error(
+    client: Client, account_id: object, balance: object, status: object, message: str
+) -> None:
+    with pytest.raises(TypeError, match=re.escape(message)):
+        Account.restore(
+            id=account_id,  # type: ignore[arg-type]  # runtime guard
+            client_id=client.id,
+            currency=Currency.USD,
+            balance=balance,  # type: ignore[arg-type]  # runtime guard
+            status=status,  # type: ignore[arg-type]  # runtime guard
+        )
+
+
+def test_restored_closed_account_rejects_deposits(client: Client) -> None:
+    restored = Account.restore(
+        id=ACCOUNT_ID,
+        client_id=client.id,
+        currency=Currency.USD,
+        balance=usd("0.00"),
+        status=AccountStatus.CLOSED,
+    )
+
+    with pytest.raises(AccountClosedError):
+        restored.deposit(usd("1.00"), client=client, performed_by=TEST_USER_ID)
+
+
 # ---------- repr and str ----------
 
 

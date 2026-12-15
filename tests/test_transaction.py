@@ -2,12 +2,14 @@
 
 import dataclasses
 import re
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from uuid import UUID
 
 import pytest
 
-from banking.transaction import Transaction, TransactionType, utc_now
+from banking.money import Currency, Money
+from banking.transaction import Transaction, TransactionType, check_period_bounds, utc_now
 from helpers import FIXED_TIME, TEST_USER_ID, usd
 
 ACCOUNT_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -101,6 +103,16 @@ def test_transaction_utc_equivalent_timestamps_are_accepted(
     assert accepted.timestamp.tzinfo is UTC
 
 
+def test_transaction_with_balance_after_in_another_currency_raises_value_error(
+    transaction: Transaction,
+) -> None:
+    # A stored row is input like any other: an entry must be in one currency throughout.
+    with pytest.raises(
+        ValueError, match=re.escape("balance_after must be in USD, the amount's currency")
+    ):
+        dataclasses.replace(transaction, balance_after=Money(Decimal("100.00"), Currency.EUR))
+
+
 # ---------- signed_amount ----------
 
 
@@ -175,3 +187,54 @@ def test_str_appends_title_when_present(transaction: Transaction) -> None:
         "2026-01-15 09:30:00 UTC DEPOSIT 100.00 USD, balance 100.00 USD (Ann Smith): "
         "Rent for January"
     )
+
+
+# ---------- check_period_bounds ----------
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (None, None),
+        (FIXED_TIME, None),
+        (None, FIXED_TIME),
+        (FIXED_TIME, FIXED_TIME),
+        (FIXED_TIME, FIXED_TIME + timedelta(hours=1)),
+    ],
+    ids=["no-bounds", "start-only", "end-only", "empty-period", "both"],
+)
+def test_check_period_bounds_accepts_aware_bounds_in_order(
+    start: datetime | None, end: datetime | None
+) -> None:
+    check_period_bounds(start, end)  # no exception is the whole assertion
+
+
+def test_check_period_bounds_accepts_bounds_in_other_zones() -> None:
+    # 10:30+01:00 is 09:30 UTC: the bounds compare as instants, so this is an empty period.
+    end_in_cet = datetime(2026, 1, 15, 10, 30, tzinfo=timezone(timedelta(hours=1)))
+
+    check_period_bounds(FIXED_TIME, end_in_cet)
+
+
+@pytest.mark.parametrize("bound", ["start", "end"])
+def test_check_period_bounds_with_naive_bound_raises_value_error(bound: str) -> None:
+    naive = datetime(2026, 1, 15, 9, 30)
+
+    with pytest.raises(ValueError, match=re.escape(f"{bound} must be timezone-aware, got ")):
+        check_period_bounds(**{"start": None, "end": None, bound: naive})
+
+
+@pytest.mark.parametrize("bound", ["start", "end"])
+@pytest.mark.parametrize("value", [date(2026, 1, 15), "2026-01-15"], ids=["date", "str"])
+def test_check_period_bounds_with_non_datetime_bound_raises_type_error(
+    bound: str, value: object
+) -> None:
+    with pytest.raises(TypeError, match=re.escape(f"{bound} must be a datetime, not ")):
+        check_period_bounds(**{"start": None, "end": None, bound: value})  # type: ignore[arg-type]
+
+
+def test_check_period_bounds_with_start_after_end_raises_value_error() -> None:
+    later = FIXED_TIME + timedelta(hours=1)
+
+    with pytest.raises(ValueError, match=re.escape("start must not be after end, got ")):
+        check_period_bounds(later, FIXED_TIME)

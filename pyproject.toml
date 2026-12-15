@@ -14,6 +14,8 @@ dependencies = [
     "pydantic-settings>=2.16",  # typed settings from BANKING_* environment variables and .env
     "pyjwt>=2.15",  # JWT access tokens (encode and decode, HS256)
     "pwdlib[argon2]>=0.4",  # Argon2id password hashing (pulls in argon2-cffi)
+    "sqlalchemy[asyncio]>=2.1",  # ORM + async extension (the [asyncio] extra pulls in greenlet)
+    "aiosqlite>=0.22",  # asyncio driver for SQLite, used by SQLAlchemy's sqlite+aiosqlite
 ]
 
 [project.optional-dependencies]

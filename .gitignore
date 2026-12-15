@@ -19,6 +19,13 @@ venv/
 # Environment / secrets
 .env
 
+# Local SQLite databases (CR 16): they hold personal data, never commit them. -wal and -shm
+# are WAL mode's companion files; -journal is a rollback journal (sqlite3 shell, backup tools).
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
 # Claude Code: personal, machine-specific settings (shared settings.json IS committed)
 .claude/settings.local.json
 

@@ -27,7 +27,10 @@ docs/python-guide/   # general Python learning guide, using this repo as the exa
 docs/claude-guide/   # how this repo uses Claude Code (CLAUDE.md, settings, agents, skills, workflow)
 src/banking/         # the Python package (the actual implementation)
 src/banking/api/     # FastAPI HTTP layer (routes, Pydantic schemas)
-tests/               # pytest test suite, mirrors src/banking/
+src/banking/sqlite/  # SQLite storage (SQLAlchemy async): repositories, unit of work, schema
+src/banking/in_memory/  # in-memory storage (the default)
+tests/               # pytest test suite, mirrors src/banking/; tests/shared/ runs the
+                     #   repository contract tests on both storage backends
 pyproject.toml       # project metadata + tool config (pytest, coverage, ruff, mypy)
 .github/workflows/   # CI (ci.yml), security: pip-audit + gitleaks (security.yml),
                      #   PR-title check (pr-title.yml), releases (release-please.yml),

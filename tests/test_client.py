@@ -292,3 +292,84 @@ def test_str_shows_name_status_and_id() -> None:
     client = Client("Ann Smith")
 
     assert str(client) == f"Ann Smith (ACTIVE, id {client.id})"
+
+
+# ---------- Given ID and restore (CR 16: rebuilding a stored client) ----------
+
+CLIENT_ID = UUID("33333333-3333-4333-8333-333333333333")
+
+
+def test_client_with_given_id_keeps_it() -> None:
+    client = Client("Ann Smith", id=CLIENT_ID)
+
+    assert client.id == CLIENT_ID
+
+
+@pytest.mark.parametrize("value", [str(CLIENT_ID), 42], ids=["str", "int"])
+def test_client_with_non_uuid_id_raises_type_error(value: object) -> None:
+    with pytest.raises(TypeError, match=re.escape("Client id must be a UUID or None, not ")):
+        Client("Ann Smith", id=value)  # type: ignore[arg-type]  # runtime guard
+
+
+@pytest.mark.parametrize(
+    ("status", "name"),
+    [
+        (ClientStatus.ACTIVE, "Ann Smith"),
+        (ClientStatus.CLOSED, "Ann Smith"),
+        (ClientStatus.ANONYMISED, ANONYMISED_CLIENT_NAME),
+    ],
+    ids=["active", "closed", "anonymised"],
+)
+def test_client_restore_keeps_id_name_and_status(status: ClientStatus, name: str) -> None:
+    restored = Client.restore(id=CLIENT_ID, name=name, status=status)
+
+    assert restored.id == CLIENT_ID
+    assert restored.name == name
+    assert restored.status is status
+
+
+def test_client_restore_anonymised_with_another_name_raises_value_error() -> None:
+    # A corrupt or hand-edited row must not bring an erased name back (CR 15).
+    with pytest.raises(
+        ValueError, match=re.escape("An ANONYMISED client must bear the anonymised name")
+    ):
+        Client.restore(id=CLIENT_ID, name="Ann Smith", status=ClientStatus.ANONYMISED)
+
+
+def test_client_restore_anonymised_with_another_name_keeps_the_name_out_of_the_message() -> None:
+    with pytest.raises(ValueError, match="anonymised name") as raised:
+        Client.restore(id=CLIENT_ID, name="Ann Smith", status=ClientStatus.ANONYMISED)
+
+    assert "Ann Smith" not in str(raised.value)
+
+
+def test_client_restore_active_client_may_bear_the_placeholder_name() -> None:
+    # Only one direction is checked: a living person may well be called "Anonymised client".
+    restored = Client.restore(id=CLIENT_ID, name=ANONYMISED_CLIENT_NAME, status=ClientStatus.ACTIVE)
+
+    assert restored.status is ClientStatus.ACTIVE
+
+
+@pytest.mark.parametrize(
+    ("client_id", "status", "message"),
+    [
+        (str(CLIENT_ID), ClientStatus.ACTIVE, "Client id must be a UUID, not str"),
+        (CLIENT_ID, "ACTIVE", "Client status must be a ClientStatus, not str"),
+    ],
+    ids=["str-id", "str-status"],
+)
+def test_client_restore_with_wrong_types_raises_type_error(
+    client_id: object, status: object, message: str
+) -> None:
+    with pytest.raises(TypeError, match=re.escape(message)):
+        Client.restore(
+            id=client_id,  # type: ignore[arg-type]  # runtime guard
+            name="Ann Smith",
+            status=status,  # type: ignore[arg-type]  # runtime guard
+        )
+
+
+def test_client_restore_with_invalid_name_raises_invalid_client_name() -> None:
+    # restore() runs __init__, so a stored name is validated like a new one.
+    with pytest.raises(InvalidClientNameError):
+        Client.restore(id=CLIENT_ID, name="   ", status=ClientStatus.ACTIVE)

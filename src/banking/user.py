@@ -2,7 +2,7 @@
 
 import re
 from enum import StrEnum
-from typing import Final, NewType, override
+from typing import Final, NewType, Self, override
 from uuid import UUID, uuid4
 
 from banking.account import Account
@@ -44,9 +44,11 @@ class User:
     The plain password never reaches this class: the API hashes it first. Usernames are stored
     in lower case, so "Ann.Smith" and "ann.smith" are the same login.
 
+    ``id`` is None for a new user (a fresh UUID is drawn); storage passes the stored one.
+
     Raises (on construction):
         TypeError: If username or password_hash is not a str, role is not a Role, or client_id
-            is neither a UUID nor None.
+            or id is neither a UUID nor None.
         ValueError: If password_hash is empty, a customer has no client_id, or an admin has one.
         InvalidUsernameError: If username breaks the username rules.
     """
@@ -62,13 +64,51 @@ class User:
         password_hash: PasswordHash,
         role: Role,
         client_id: UUID | None = None,
+        id: UUID | None = None,
     ) -> None:
         self.username: Final = normalize_username(username)
         self.password_hash: Final = _validated_hash(password_hash)
         self.role: Final = _validated_role(role)
         self.client_id: Final = _validated_client_id(client_id, role)
-        self.id: Final[UUID] = uuid4()
+        if id is not None and not isinstance(id, UUID):
+            raise TypeError(f"User id must be a UUID or None, not {type(id).__name__}")
+        self.id: Final[UUID] = uuid4() if id is None else id
         self._is_active = True
+
+    @classmethod
+    def restore(
+        cls,
+        *,
+        id: UUID,
+        username: str,
+        password_hash: PasswordHash,
+        role: Role,
+        client_id: UUID | None,
+        is_active: bool,
+    ) -> Self:
+        """Rebuild a stored user exactly (storage adapters only).
+
+        It runs __init__, so every construction rule still applies, then sets is_active from
+        inside the class.
+
+        Raises:
+            TypeError: If id is not a UUID, is_active is not a bool, or __init__ rejects a type.
+            ValueError: If __init__ rejects the hash or the role/client_id pair.
+            InvalidUsernameError: If the stored username breaks the rules.
+        """
+        if not isinstance(id, UUID):
+            raise TypeError(f"User id must be a UUID, not {type(id).__name__}")
+        if not isinstance(is_active, bool):
+            raise TypeError(f"User is_active must be a bool, not {type(is_active).__name__}")
+        user = cls(
+            username=username,
+            password_hash=password_hash,
+            role=role,
+            client_id=client_id,
+            id=id,
+        )
+        user._is_active = is_active
+        return user
 
     @property
     def is_active(self) -> bool:

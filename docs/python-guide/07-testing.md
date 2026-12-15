@@ -13,13 +13,19 @@ Development agents must follow the **DO** / **DON'T** rules. It builds on
 
 ```
 tests/
-├── conftest.py          # shared fixtures (client, account, storage, new_uow), found by pytest
-├── helpers.py           # shared plain helpers: usd(), FIXED_TIME, fixed_clock(), SettableClock
+├── conftest.py          # shared fixtures (client, account, new_uow, backend_uow), found by pytest
+├── helpers.py           # shared plain helpers: usd(), FIXED_TIME, fixed_clock(), sqlite_url()
 ├── test_client.py       # tests for src/banking/client.py
 ├── test_transaction.py  # tests for src/banking/transaction.py
-└── in_memory/           # mirrors src/banking/in_memory/
-    ├── test_in_memory_client_repository.py   # tests for in_memory/client_repository.py
-    └── test_in_memory_unit_of_work.py        # tests for in_memory/unit_of_work.py
+├── shared/              # contract tests: run against every storage backend (section 6)
+│   ├── test_shared_client_repository.py      # the ClientRepository Protocol's promises
+│   └── test_shared_unit_of_work.py           # the UnitOfWork Protocol's promises
+├── in_memory/           # mirrors src/banking/in_memory/: in-memory internals only
+│   ├── test_in_memory_client_repository.py   # tests for in_memory/client_repository.py
+│   └── test_in_memory_unit_of_work.py        # tests for in_memory/unit_of_work.py
+└── sqlite/              # mirrors src/banking/sqlite/: SQLite-only behaviour
+    ├── test_sqlite_types.py                  # tests for sqlite/types.py
+    └── test_sqlite_concurrency.py            # BEGIN IMMEDIATE, versions, lock waits
 ```
 
 **DO** create one test file per module: `src/banking/<name>.py` → `tests/test_<name>.py`, and
@@ -282,6 +288,41 @@ def test_can_operate(..., arrange: Callable[[User], None], expected: bool) -> No
 **DO** give readable `ids` so failures say which case broke.
 **DON'T** parametrize unrelated scenarios into one test just to save lines.
 
+### Contract tests: one test, several implementations
+
+The storage Protocols have two implementations since CR 16, in memory and SQLite, and both must
+keep the same promises. In JUnit you would write an abstract test class and one subclass per
+implementation. In pytest you **parametrize a fixture** instead: `params=` runs every test that
+uses it once per value, and `request.param` says which one this run is. From
+[`tests/conftest.py`](../../tests/conftest.py):
+
+```python
+@pytest.fixture(params=["memory", "sqlite"])
+async def backend_uow(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[UnitOfWorkFactory]:
+    if request.param == "memory":
+        storage = InMemoryStorage()
+        yield lambda: InMemoryUnitOfWork(storage)
+    else:
+        engine = create_sqlite_engine(sqlite_url(tmp_path / "bank.db"))
+        await create_schema(engine)
+        sessions = session_maker(engine)
+        yield lambda: SqliteUnitOfWork(sessions)
+        await engine.dispose()  # teardown: runs after the test, pass or fail
+```
+
+- **Test IDs name the backend.** A string param becomes part of the test ID:
+  `test_get_unknown_client_raises_client_not_found[sqlite]`. Use `ids=` when the params are
+  objects with unreadable reprs.
+- **An async fixture with `yield` has async teardown.** The code after `yield` runs after the
+  test, like a `finally`; with pytest-asyncio in auto mode an `async def` fixture needs no marker.
+- **One folder per role.** `tests/shared/` holds the contract tests (they use only the
+  Protocol, through `backend_uow`); `tests/in_memory/` and `tests/sqlite/` test what only one
+  implementation has (a `__repr__`, tombstones, `BEGIN IMMEDIATE`, a schema version).
+- **No mocks: a real database.** Each SQLite run gets a fresh file under `tmp_path`, so tests
+  never share data and never write into the repository. A file costs a few milliseconds.
+
 ---
 
 ## 7. Mocks and test doubles
@@ -370,7 +411,13 @@ assert tx.timestamp.tzinfo is UTC
 When patching is truly unavoidable, use pytest's built-in `monkeypatch` fixture rather than
 `unittest.mock.patch` decorators. This repo uses it only where the thing under test *is* the
 environment: `monkeypatch.setenv` / `delenv` for the `BANKING_*` settings, and
-`monkeypatch.chdir` (section 10).
+`monkeypatch.chdir` (section 10). `monkeypatch.setattr` can also turn a real function into a
+**call-counting spy**: `test_lifespan_restart_does_not_hash_the_admin_password` in
+[`tests/api/test_api_main.py`](../../tests/api/test_api_main.py) replaces
+`banking.api.main.hash_password` with a wrapper that records each call and then calls the real
+function, and asserts the list is empty after a restart. Patch the name **where it is looked
+up**: `main.py` did `from banking.api.security import hash_password`, so patching
+`banking.api.security.hash_password` would leave `main`'s own reference untouched.
 
 For files, use the built-in `tmp_path` fixture, which gives each test a fresh temporary folder.
 

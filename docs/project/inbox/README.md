@@ -42,7 +42,8 @@ number, so a feature folder's `NNN` may differ from the prefix here.
 | 15 Hard close (anonymise) | 14 |
 
 CR 16 SQLite persistence was **dropped** from version 1.0.0 by the owner on 2026-12-13 (the app
-is feature complete without a database); its record is in
+is feature complete without a database), and **revived** on 2026-12-14 as a post-1.0.0 CR unless
+the owner decides otherwise; its record is in
 [`features/016-sqlite-persistence/`](../features/016-sqlite-persistence/notes.md).
 
 Where there is freedom: 07 and 08 can swap, 09 can start right after 05, and 12 and 13 can swap.

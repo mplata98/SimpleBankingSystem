@@ -798,4 +798,4 @@ your type hints, and log in with **Authorize**. (`fastapi` is the CLI from the
 
 ---
 
-<sub>← [8. Async with asyncio](08-async.md) · [Guide index](README.md)</sub>
+<sub>← [8. Async with asyncio](08-async.md) · [Guide index](README.md) · [10. Databases with SQLAlchemy](10-sqlalchemy.md) →</sub>

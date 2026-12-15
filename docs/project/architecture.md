@@ -6,7 +6,8 @@
 > (transfers), CR 08 (statements and reports), CR 09 (API foundation, errors and client
 > endpoints), CR 10 (API for money operations, statements and reports), CR 11 (authentication
 > and roles), CR 12 (idempotency keys), CR 13 (admin audit log), CR 14 (closing accounts and
-> clients) and CR 15 (hard close). CR 16 (SQLite persistence) was dropped.
+> clients) and CR 15 (hard close). CR 16 (SQLite persistence), dropped from 1.0.0 on
+> 2026-12-13, was revived on 2026-12-14 as a post-1.0.0 CR: data can be kept in a SQLite file.
 > This page describes the design agreed in the owner's design session of 2026-12-12, based on
 > [requirements.md](requirements.md). It is built step by step by the change requests in the
 > [inbox](inbox/README.md) and is updated as the code is written. Per-CR status is in the
@@ -65,9 +66,21 @@ src/banking/
 │   ├── idempotency_repository.py  # InMemoryIdempotencyRepository
 │   ├── audit_log_repository.py    # InMemoryAuditLogRepository
 │   └── unit_of_work.py            # InMemoryStorage (committed data) + InMemoryUnitOfWork
+├── sqlite/                  # SQLAlchemy async ORM + aiosqlite implementations (CR 16) [async]
+│   ├── types.py                   # UtcDateTime, DecimalText (TypeDecorators)
+│   ├── models.py                  # Base and the six *Row classes: the schema
+│   ├── database.py                # require_sqlite_url, create_sqlite_engine, create_schema,
+│   │                              #   session_maker, SCHEMA_VERSION, DEFAULT_BUSY_TIMEOUT
+│   ├── client_repository.py       # SqliteClientRepository
+│   ├── account_repository.py      # SqliteAccountRepository
+│   ├── transaction_repository.py  # SqliteTransactionRepository
+│   ├── user_repository.py         # SqliteUserRepository
+│   ├── idempotency_repository.py  # SqliteIdempotencyRepository
+│   ├── audit_log_repository.py    # SqliteAuditLogRepository
+│   └── unit_of_work.py            # SqliteUnitOfWork: one session, one BEGIN IMMEDIATE
 ├── bank.py                  # Bank: async service, account locks, users lock, key claims [async]
 └── api/                     # HTTP layer (FastAPI). Only this package imports fastapi/pydantic.
-    ├── main.py              # lifespan (settings, Bank, first admin), create_app(), `app`
+    ├── main.py              # lifespan (settings, storage, Bank, first admin), create_app()
     ├── paths.py             # API_PREFIX, TOKEN_URL (no package imports: no cycles)
     ├── settings.py          # Settings: BANKING_* environment variables (pydantic-settings)
     ├── security.py          # Password type, Argon2 hashing (pwdlib), JWT (PyJWT), authenticate
@@ -131,9 +144,18 @@ User (username, password hash, role ADMIN|CUSTOMER, is_active)
   allowed. An admin can rename a client. Details (implemented in `client.py`, CR 02):
   - **`Client` is a plain class, not a dataclass:** it is an *entity* (identity matters), not a value
     object like `Money`. `==` and `hash` are inherited from `object`, so two clients are equal only
-    if they are the same object. ID-based equality can come with a database adapter later, if one is ever added.
+    if they are the same object. The SQLite adapter (CR 16) doesn't need ID-based equality
+    either: repositories still hand out copies, and callers compare IDs.
   - **`id`** is a plain attribute annotated `Final[UUID]`, set to `uuid4()` in `__init__`. mypy
     rejects any reassignment; there is no runtime enforcement.
+  - **Rebuilding a stored client (CR 16).** `__init__` takes a keyword-only `id: UUID | None =
+    None` (None draws a `uuid4()`), and `Client.restore(*, id, name, status)` rebuilds a row
+    exactly: it runs `__init__` (so every name rule applies), then sets the status from inside
+    the class. A `Final` attribute can only be assigned in `__init__`, which is why the ID enters
+    there. `restore` refuses an `ANONYMISED` client whose name isn't `ANONYMISED_CLIENT_NAME`, so
+    a corrupt row can't bring an erased name back. `Account.restore` (balance and status, no
+    ledger replay; a closed account holding money, a negative balance or another currency is
+    refused) and `User.restore` (`is_active`) work the same way. Storage adapters only.
   - **`name`** is a read-only `@property` backed by `_name`, and changes only through `rename()`
     (no setter). The length limit is counted **after** stripping, in `str` characters (code
     points). Only surrounding whitespace is stripped; inner whitespace is kept.
@@ -315,8 +337,7 @@ The project uses **async on purpose, as a teaching example** (owner's decision, 
   models `Statement` and `BalancesReport`, and the exceptions only do validation and
   arithmetic. There is nothing to wait for, so they stay plain and easy to test.
 - **The storage and service layers are async:** each repository is an async `Protocol`, with
-  in-memory implementations. A database adapter could be added later without changing `Bank`
-  (not part of version 1.0.0).
+  in-memory implementations and, since CR 16, SQLite ones. `Bank` did not change for them.
 - **`Bank` is the async service** that callers use. It loads objects from the repositories, calls
   the synchronous domain methods, and saves the results through a Unit of Work.
 - The HTTP entry point is FastAPI, served by Uvicorn, which runs the event loop. A CLI or demo
@@ -381,7 +402,7 @@ Details (implemented in `bank.py`, CR 05):
 - **Users (CR 11).** `create_client(name, *, username, password_hash, performed_by)` builds the
   `Client` (`performed_by`'s type checked first, then the name) and its customer `User`, and stores both in **one** unit of work: a taken
   username (`UsernameTakenError`) stores no client either. `create_admin(username,
-  password_hash)` stores an admin (the lifespan creates the first one). `get_user(user_id)` and
+  password_hash)` stores an admin (the lifespan ensures the first one exists). `get_user(user_id)` and
   `get_user_by_username(username)`; the latter applies `USERNAME_PATTERN` first and only ever
   raises `UserNotFoundError` (or `TypeError`), so a malformed or look-alike name is simply "not
   found", lowercases, then looks up. **Every user creation holds `self._users_lock`** (one
@@ -426,8 +447,10 @@ Details (implemented in `bank.py`, CR 05):
   `dict.update` calls with no `await`. Strictly, the in-memory unit of work reads committed data
   live (a `ChainMap`), which is "read committed", not a snapshot; it acts as a snapshot only
   because no repository `await` ever suspends, so the whole block runs without another task in
-  between. A database adapter (not planned) would need snapshot isolation (for example
-  `REPEATABLE READ`) for the same guarantee. That is also why `balances_report` does not call
+  between. On SQLite (CR 16) the guarantee is stronger and doesn't depend on that: the block is
+  one `BEGIN IMMEDIATE` transaction, and no other writer runs while it does, so the reads are
+  serializable. (Another database would need at least snapshot isolation, `REPEATABLE READ`.)
+  That is also why `balances_report` does not call
   `list_clients()` and `list_accounts()` (N+1 separate blocks). Locking every account instead
   would stop all money movement while an admin reads a report.
 
@@ -448,9 +471,11 @@ here. Its value in this project is learning the patterns in a codebase small eno
   data, so a hard close has nothing to erase from it).
 - **Unit of Work:** `Bank` writes inside `async with uow:`. Staged changes are applied only if the
   block finishes. If it raises, nothing is applied. This makes a transfer (two balances and two
-  ledger entries) **atomic**. With a database it would map onto a real database transaction.
-- Everything is in memory and lost on restart. Persistence (the SQLite CR 16) was **dropped from
-  version 1.0.0** by the owner on 2026-12-13: the app is feature complete without a database.
+  ledger entries) **atomic**. On SQLite (CR 16) it *is* a database transaction.
+- **Two backends, one contract.** In memory (the default) everything is lost on restart. With
+  `BANKING_DATABASE_URL` set to a `sqlite+aiosqlite:///...` file URL, the data lives in that
+  SQLite file (CR 16; dropped from 1.0.0 on 2026-12-13, revived on 2026-12-14). The same contract
+  tests (`tests/shared/`) run against both, through one parametrized fixture.
 
 Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, CR 04):
 
@@ -547,6 +572,69 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
 - `__repr__` of storage, repositories and the unit of work shows counts, never contents (client
   names and usernames are personal data).
 
+Details (implemented in `sqlite/`, CR 16):
+
+- **A separate persistence model.** The domain classes are not mapped: they use `__slots__` and
+  `Final`, and mapping would make every loaded object session-bound, which breaks "repositories
+  hand out copies". `models.py` holds one `*Row` class per table on one `Base.metadata`, and
+  each repository translates both ways (`Client.restore(...)` out, `ClientRow(...)` in). The
+  domain imports nothing from SQLAlchemy; `import banking` doesn't load it.
+- **Schema.** `clients`, `accounts`, `transactions`, `users`, `idempotency_records`,
+  `audit_log`. A `seq INTEGER PRIMARY KEY` (SQLite's rowid, assigned in insert order) only where
+  the contract promises an order: clients and accounts in creation order, the ledger's append
+  order for equal timestamps, the audit log's storage order. The UUID stays the identity, as a
+  unique column. Users are keyed by ID with a unique `username`; idempotency records by
+  `(user_id, key)`. No foreign keys: repositories don't check references (`Bank` does), and the
+  shared tests store, for example, ledger entries for accounts that were never stored.
+- **Types.** Money is `DecimalText`: the exact `str(Decimal)` in a TEXT column, because SQLite's
+  NUMERIC is a float and `999999999999999.99` has one digit more than a double holds; the
+  exponent survives too (`10.5` stays `10.5`). Times are `UtcDateTime`: naive UTC text in
+  SQLAlchemy's fixed-width format (so text order is time order), with `datetime.UTC` attached on
+  the way out, the very object the domain checks with `is`. Enums are stored by name (equal to
+  the value for every `StrEnum` here), UUIDs as 32 hex characters, audit `details` as JSON. The
+  repositories check every argument the Protocols promise to check *before* any SQL runs: an
+  error inside a `TypeDecorator` arrives wrapped in `StatementError`.
+- **Every read is a `select()`, never `session.get()`.** A select first flushes the session's
+  pending changes (autoflush), so a block reads its own writes, like the `ChainMap`. Every read
+  builds a new domain object, so callers get copies, like `deepcopy`.
+- **The versioned repositories keep the rows they read.** `ClientRow`, `AccountRow` and
+  `UserRow` have a `version` column (`version_id_col`, JPA's `@Version`). The session's identity
+  map holds rows only weakly, so once `get()` has turned a row into a domain object Python would
+  free it, and `update()`'s select would load the *current* version: the check would compare a
+  version with itself. Each of these repositories therefore holds its rows in a dict for the
+  unit of work's lifetime (found by the stale-data test, not foreseen in the plan).
+- **Writes.** `add` / `append` select by ID (`ValueError` if present), then `session.add(row)`;
+  `update` selects the row (`...NotFoundError` if absent) and copies the changeable fields onto
+  it. `users.delete` deletes the row and **flushes at once**: inside one flush SQLAlchemy emits
+  INSERTs and UPDATEs before DELETEs, so re-adding the freed username in the same block would
+  otherwise hit the unique index. The repository also remembers the IDs deleted in the block,
+  so their reuse raises `ValueError`, like the in-memory tombstones. `redact_client_name` is one
+  ORM `UPDATE ... WHERE client_id = ? AND client_name != ?`; `seq` and every financial field stay.
+  `idempotency.save` selects, then updates or adds (never two INSERTs for one key).
+- **The version only moves when a value changes.** SQLAlchemy compares attribute history with
+  `==`, so copying an equal value emits no UPDATE: `Decimal("150.0")` replacing
+  `Decimal("150.00")` would keep the old text. No domain operation produces an equal balance
+  with a new exponent, so this is a documented limit, not a bug.
+- **The unit of work** opens one `AsyncSession` in `__aenter__` (no SQL yet), builds the six
+  repositories on it, and in `__aexit__` commits or rolls back, then always closes the session
+  (which returns the connection to the pool). A commit can fail here, unlike in memory: a lock
+  timeout, a unique index, a stale version. The error then propagates as a 500, and nothing is
+  stored.
+- **Engine** (`create_sqlite_engine`): `hide_parameters=True`, so error messages and logs show
+  the SQL but never the values (names, usernames, password hashes); never turn on `echo`, which
+  logs them separately. Every connection uses WAL, and every transaction starts with `BEGIN
+  IMMEDIATE` (see [Concurrency](#concurrency)). In-memory SQLite URLs are refused: they share
+  one connection, so concurrent units of work would share one transaction.
+- **Schema creation: `create_all` plus a version stamp, no Alembic yet.** `create_schema()`
+  creates missing tables and stamps `PRAGMA user_version = 1` on a new database, and refuses to
+  start (`RuntimeError`) on a database stamped with another version, because `create_all`
+  never alters an existing table. The first CR that changes the schema brings Alembic and
+  stamps existing databases.
+- **Personal data on disk.** Names, usernames and password hashes now live in a file, which is
+  git-ignored with its `-wal`, `-shm` and `-journal` companions. A hard close still erases them
+  (an UPDATE and a DELETE); old values can stay in free pages or the WAL until overwritten
+  (`PRAGMA secure_delete` could be a later CR).
+
 ## Concurrency
 
 - asyncio runs on one thread, and a task only pauses at an `await`. The danger is a
@@ -577,7 +665,45 @@ Details (implemented in `repositories.py`, `unit_of_work.py` and `in_memory/`, C
   free after the commit (stored), both correct. Leaving it out keeps the lock order unchanged.
 - Validation happens before any change, and the Unit of Work guarantees all-or-nothing.
 - **Single server instance only** (owner's decision): in-memory locks don't work across processes.
-  Multi-instance safety would need database-level locking and is out of scope.
+  On SQLite, `BEGIN IMMEDIATE`, the unique keys and the version columns live in the file and
+  would still hold for several processes; the asyncio locks and the idempotency claim set would
+  not. Multiple instances stay out of scope.
+- **What the asyncio locks still guarantee, and what SQLite enforces (CR 16).** Single process:
+
+  | Mechanism | In memory | With SQLite |
+  | --- | --- | --- |
+  | Per-account `asyncio.Lock` | **The** guard against lost updates | Not needed for correctness: `BEGIN IMMEDIATE` serializes every unit of work. Kept because `Bank` is shared, and because it queues same-account work in the event loop (FIFO, cheap) instead of in SQLite's busy handler. |
+  | Sorted lock order (transfers) | Prevents deadlock | Unchanged. The database lock is always taken **last** (the unit of work is the innermost context manager), so it can't close a cycle. |
+  | Per-client lock, lock invariant 1 | Stops a stale upsert from resurrecting a deleted login or an erased name | Kept. The database adds a backstop: `update` of a deleted row finds nothing (`UserNotFoundError`) instead of upserting, and a stale version raises `StaleDataError`. |
+  | `_users_lock` (unique usernames) | The only guard | Kept. The **unique index on `username`** is now the real guard. |
+  | Idempotency claim set | 409 for a key in flight | Kept, for the immediate 409. The **primary key `(user_id, key)`** guarantees one record per key. |
+  | Statement / report consistency | Holds only because in-memory `await`s never suspend | **Serializable**: one `BEGIN IMMEDIATE` transaction, with no other writer while it runs |
+  | Lock invariant 2 (no entry for a CLOSED account) | Unchanged | Unchanged |
+
+- **`BEGIN IMMEDIATE`, not row locks (CR 16).** SQLite has no row locks and no `SELECT ... FOR
+  UPDATE`; its finest lock is "one writer for the whole file". Python's `sqlite3` driver by
+  default starts a transaction only before the first write, so the engine disables that
+  (`isolation_level = None`, SQLAlchemy's documented recipe) and emits its own BEGIN from a
+  `begin` event. A plain (DEFERRED) `BEGIN` reads first and upgrades at the first write, which
+  fails with `SQLITE_BUSY` (in WAL, `SQLITE_BUSY_SNAPSHOT`, which waiting can't fix) when another
+  connection wrote meanwhile: two deposits on different accounts would fail at random.
+  `BEGIN IMMEDIATE` takes the write lock up front, so a transaction never fails halfway, and a
+  waiting one retries until the busy timeout (5 s by default). The cost: every unit of work,
+  reads included, runs one at a time; for a single-process app with short transactions that is
+  the right trade. The wait happens on aiosqlite's thread, so the event loop keeps serving
+  other tasks.
+- **Optimistic `version` columns as well.** With `BEGIN IMMEDIATE` a lost update can't happen,
+  so the check never fires in normal operation. It keeps working where `BEGIN IMMEDIATE` doesn't
+  exist (PostgreSQL at `READ COMMITTED`), and it turns the one remaining way to lose an update
+  (someone changing the transaction mode) into a loud `StaleDataError` (a 500) instead of a
+  wrong balance. The domain objects carry no version: `Bank` reads and writes in the *same*
+  unit of work, and the repository remembers the row (and its version) that was read.
+- **Lock invariant 3 (CR 16): while a unit of work is open, never await an `asyncio` lock and
+  never open a second unit of work in the same task.** Under `BEGIN IMMEDIATE` a nested unit of
+  work waits for a write lock its own outer one holds; it fails with `OperationalError: database
+  is locked` after the busy timeout (not a hang). `Bank` keeps the rule: every lock is entered
+  before its unit of work, and the existence checks are separate, closed units. A test documents
+  the failure mode.
 
 Details (implemented in `bank.py`, CR 06 and CR 07):
 
@@ -747,7 +873,9 @@ Details (implemented in `bank.py`, CR 06 and CR 07):
   `BANKING_JWT_SECRET_KEY` (required, at least 32 characters), `BANKING_ADMIN_USERNAME`
   (default `admin`; the username rules, checked with `User`'s own `normalize_username`),
   `BANKING_ADMIN_PASSWORD` (required, the password rules),
-  `BANKING_ACCESS_TOKEN_MINUTES` (default 30, 1 to 1440), from the environment or a git-ignored
+  `BANKING_ACCESS_TOKEN_MINUTES` (default 30, 1 to 1440), `BANKING_DATABASE_URL` (CR 16;
+  optional: unset keeps the data in memory, a `sqlite+aiosqlite:///` file URL keeps it in that
+  file; one setting, so there is no contradictory "sqlite without a URL"), from the environment or a git-ignored
   `.env`. A missing or invalid value stops startup with a `ValidationError` whose text hides the
   input (`hide_input_in_errors=True`). How to set them up: [development.md](development.md).
 - **Single instance:** unique usernames rely on `Bank`'s users lock, like the account locks.
@@ -887,9 +1015,15 @@ Design rules (full guide: [python-guide/09-fastapi.md](../python-guide/09-fastap
 
 ### Details (implemented in `api/`, CR 09)
 
-- **Composition root:** the `lifespan` in `main.py` creates one `InMemoryStorage` and one `Bank`
+- **Composition root:** the `lifespan` in `main.py` opens the storage and creates one `Bank`
   at startup and stores the `Bank` on `app.state`; `get_bank` reads it from there. Since CR 11 it
-  also reads the `Settings`, creates the first admin and warms up the dummy hash. Tests build a
+  also reads the `Settings`, creates the first admin and warms up the dummy hash. Since CR 16,
+  `_open_storage(settings.database_url)` yields the unit-of-work factory: in memory, or a SQLite
+  engine (schema created if missing) that is disposed at shutdown. The first admin is
+  **ensured**, not created (`_ensure_admin`): missing, it is created (only then is the password
+  hashed); present as an admin, it is kept as stored, so `BANKING_ADMIN_PASSWORD` does not
+  rotate its password; held by a customer, startup stops with a `RuntimeError` that doesn't
+  name the user. Tests build a
   fresh app with `create_app()` and override `get_bank` and `get_settings` with their own.
 - **Docs stay at the root:** `/docs` and `/openapi.json` are not under `/api/v1`; every API route is.
 - **Request schemas forbid unknown fields** (`extra="forbid"`), so a misspelled field is a 422
@@ -1022,9 +1156,10 @@ currencies, 02 Client, 03 Accounts and transactions, 04 Repositories and Unit of
 clients and accounts, 06 Deposits and withdrawals, 07 Transfers, 08 Statements and reports,
 09 API foundation, 10 API: money and statements, 11 Authentication and roles, 12 Idempotency
 keys, 13 Admin audit log, 14 Closing accounts and clients, 15 Hard close. CR 16 SQLite persistence was dropped on
-2026-12-13 (owner's decision; record in [features/016-sqlite-persistence](features/016-sqlite-persistence/notes.md)).
+2026-12-13 and revived on 2026-12-14 as a **post-1.0.0** CR (the owner may decide otherwise; record in
+[features/016-sqlite-persistence](features/016-sqlite-persistence/notes.md)).
 
-**Later list (no CR yet):** SQLite persistence (dropped from 1.0.0), transfer reversal by an admin (a new pair of entries, never edits),
+**Later list (no CR yet):** Alembic migrations (with the first schema change), transfer reversal by an admin (a new pair of entries, never edits),
 automatic hard close after a retention period, multiple server instances. A UI (static frontend or
 a separate Django project) is also out of scope for now.
 
@@ -1041,8 +1176,8 @@ a separate Django project) is also out of scope for now.
 | Double-entry transfers with `transfer_id` | Each account's history stays complete on its own. |
 | Statement totals and closing balance as derived properties | An inconsistent statement can't be built; the invariant test compares two calculations. |
 | Opening balance summed from the ledger before `start` | Uses the tested invariant "balance == sum of the ledger"; the half-open range counts each entry once. |
-| Unit of Work | Atomic (all-or-nothing) transfers; maps onto DB transactions later. |
-| UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; would map onto a DB session if a database is added later. |
+| Unit of Work | Atomic (all-or-nothing) transfers; on SQLite it is one database transaction (CR 16). |
+| UoW factory; repositories reached through the UoW | One staging area per operation (concurrency-safe); every write goes through a UoW; on SQLite one `AsyncSession` per unit of work (CR 16). |
 | Copies + per-UoW staging area | Uncommitted changes can't leak through shared objects or shared storage; read-your-writes inside a block. |
 | Balance as a read-only property | Every balance change goes through validated methods and creates a transaction. |
 | Custom exceptions, all in `exceptions.py` | Callers can react to specific errors; the hierarchy reads as one unit. |
@@ -1079,6 +1214,12 @@ a separate Django project) is also out of scope for now.
 | No personal data in audit `details` (CR 13) | The log stays strictly append-only, and a hard close has nothing to erase from it; it still says who did what, to which ID, and when. |
 | `performed_by: UUID` on the admin methods (CR 13) | `Bank` authorizes nothing with it (the router does), so it records only the ID, as `open_account` already did. |
 | Paginated envelope with `total` for the audit log (CR 13) | A bare array can't grow without a breaking change; `total` tells a client when to stop. |
+| SQLAlchemy async ORM with separate `*Row` classes (CR 16) | The domain stays free of the database and keeps its copy semantics; every Python-to-storage conversion has one home. |
+| `BEGIN IMMEDIATE` plus optimistic `version` columns (CR 16) | SQLite has no row locks; taking the write lock up front means no transaction fails halfway, and the versions are the portable, loud check. |
+| Money as exact text, times as naive UTC text (CR 16) | SQLite has no decimal or zoned time type; text keeps every digit and the exponent, and fixed-width UTC text sorts as time. |
+| `create_all` plus a `user_version` guard, Alembic later (CR 16) | One schema version, nothing to migrate yet; the guard turns a mismatch into a clear startup error. |
+| One `BANKING_DATABASE_URL`, in memory by default (CR 16) | Tests, CI and `fastapi dev` behave as before; one optional setting can't contradict itself. |
+| The first admin is ensured, not created (CR 16) | Stored data survives a restart, so the admin does too; the password setting never silently rotates it. |
 | FastAPI as a thin layer; schemas separate from domain | The API can change without touching business rules, and rules are tested without HTTP. |
 | Every class has `__repr__` and `__str__` | `__repr__` helps debugging, `__str__` gives user-friendly output (required by the spec). |
 

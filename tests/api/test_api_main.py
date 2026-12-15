@@ -1,27 +1,161 @@
 """Tests for the app factory: lifespan, route table and the served OpenAPI document."""
 
+import re
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from banking.api.main import create_app
+from banking.api.security import hash_password
 from banking.bank import Bank
-from helpers import TEST_PASSWORD, TEST_SECRET_KEY, UNKNOWN_ID, assert_problem
+from banking.user import PasswordHash, Role, User
+from helpers import (
+    TEST_PASSWORD,
+    TEST_SECRET_KEY,
+    UNKNOWN_ID,
+    add_client,
+    assert_problem,
+    sqlite_url,
+)
 
 PROBLEM_CONTENT: dict[str, Any] = {
     "application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}
 }
 
 
-@pytest.mark.usefixtures("clean_environment")
-async def test_lifespan_creates_a_bank(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The lifespan reads its settings from the environment (the overrides don't apply to it).
+# The lifespan reads its settings from the environment (the `app` fixture's overrides don't
+# apply to it), so these tests start from clean_environment: no developer .env, and in
+# particular no BANKING_DATABASE_URL, may reach them. It also makes tmp_path the working
+# directory, so even a relative database URL would land there.
+
+
+@pytest.fixture
+def lifespan_environment(clean_environment: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The variables the lifespan needs, set to the test placeholders; storage in memory."""
     monkeypatch.setenv("BANKING_JWT_SECRET_KEY", TEST_SECRET_KEY)
     monkeypatch.setenv("BANKING_ADMIN_PASSWORD", TEST_PASSWORD)
 
+
+@pytest.fixture
+def database_environment(
+    lifespan_environment: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """As lifespan_environment, plus BANKING_DATABASE_URL: a SQLite file under tmp_path."""
+    monkeypatch.setenv("BANKING_DATABASE_URL", sqlite_url(tmp_path / "bank.db"))
+
+
+async def start_and_add_client(name: str, *, username: str) -> None:
+    """Run the app once (a server start and stop) and create a client with a login meanwhile."""
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        bank: Bank = app.state.bank
+        await add_client(bank, name, username=username)
+
+
+async def start_and_find(username: str) -> User:
+    """Run the app once and return the stored user with this username."""
+    app = create_app()  # a new app per start: what a restarted server builds
+    async with app.router.lifespan_context(app):
+        bank: Bank = app.state.bank
+        return await bank.get_user_by_username(username)
+
+
+async def start_and_list_client_names() -> list[str]:
+    """Run the app once and return the names of the stored clients."""
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        bank: Bank = app.state.bank
+        return [client.name for client in await bank.list_clients()]
+
+
+@pytest.mark.usefixtures("lifespan_environment")
+async def test_lifespan_without_database_url_uses_memory(tmp_path: Path) -> None:
+    await start_and_add_client("Ann Smith", username="ann.smith")
+
+    after_restart = await start_and_list_client_names()
+
+    assert after_restart == []  # in memory: a restart starts empty, as before CR 16
+    assert list(tmp_path.iterdir()) == []  # and no database file was written
+
+
+@pytest.mark.usefixtures("lifespan_environment")
+async def test_lifespan_creates_a_bank() -> None:
+    app = create_app()
+
     async with app.router.lifespan_context(app):
         assert isinstance(app.state.bank, Bank)
+
+
+@pytest.mark.usefixtures("database_environment")
+async def test_lifespan_with_database_url_keeps_data_across_restarts() -> None:
+    await start_and_add_client("Ann Smith", username="ann.smith")
+
+    after_restart = await start_and_list_client_names()
+
+    assert after_restart == ["Ann Smith"]
+
+
+@pytest.mark.usefixtures("database_environment")
+async def test_lifespan_closes_the_database_at_shutdown(tmp_path: Path) -> None:
+    app = create_app()
+
+    async with app.router.lifespan_context(app):
+        wal_while_running = (tmp_path / "bank.db-wal").exists()
+
+    # SQLite removes the WAL file when the last connection closes, so after shutdown it is
+    # gone only if the lifespan disposed the engine (closed every pooled connection).
+    assert wal_while_running
+    assert not (tmp_path / "bank.db-wal").exists()
+
+
+@pytest.mark.usefixtures("database_environment")
+async def test_lifespan_restart_keeps_the_existing_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = await start_and_find("admin")
+    # A changed password setting does not rotate an existing admin's password ("ensure").
+    monkeypatch.setenv("BANKING_ADMIN_PASSWORD", "another-password-0000")
+
+    second = await start_and_find("admin")
+
+    assert first.role is Role.ADMIN
+    assert (second.id, second.password_hash) == (first.id, first.password_hash)
+
+
+@pytest.mark.usefixtures("database_environment")
+async def test_lifespan_restart_does_not_hash_the_admin_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await start_and_find("admin")  # the first start creates the admin (and hashes)
+    calls: list[str] = []
+
+    def counting_hash(password: str) -> PasswordHash:
+        calls.append("hash")
+        return hash_password(password)  # the real function: only the counting is added
+
+    # Patch the name main.py looks up: it imported hash_password into its own namespace.
+    # (The dummy hash of warm_up() is computed in security.py and is not counted.)
+    monkeypatch.setattr("banking.api.main.hash_password", counting_hash)
+
+    await start_and_find("admin")
+
+    assert calls == []
+
+
+@pytest.mark.usefixtures("database_environment")
+async def test_lifespan_refuses_an_admin_username_held_by_a_customer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await start_and_add_client("Ann Smith", username="ann.smith")
+    monkeypatch.setenv("BANKING_ADMIN_USERNAME", "ann.smith")
+
+    with pytest.raises(RuntimeError, match=re.escape("belongs to a customer")) as raised:
+        await start_and_find("ann.smith")
+
+    assert "ann.smith" not in str(raised.value)  # usernames are personal data
 
 
 def test_api_routes_are_exactly_the_documented_endpoints(app: FastAPI) -> None:

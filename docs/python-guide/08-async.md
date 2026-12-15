@@ -430,6 +430,21 @@ still fail.
 each commit the interleaving is the same on every run. That is why a race test may assert an
 exact outcome (`[Client, ClientClosedError]`) with no branches.
 
+**Locks and database transactions (CR 16).** With SQLite, every unit of work is a `BEGIN
+IMMEDIATE` transaction: SQLite's one write lock for the whole file, taken at the start, so the
+database itself now prevents the lost update above. The `asyncio` locks stay, because they queue
+same-account work cheaply in the event loop and because the unique indexes and versions are
+backstops, not the design (the table in
+[architecture: Concurrency](../project/architecture.md#concurrency)). Two locks now exist, one
+in Python and one in the file, so their **order** matters: always take the `asyncio` lock
+*first* and open the unit of work *last* (it is the innermost `async with`). That gives
+**lock invariant 3: while a unit of work is open, never await an `asyncio` lock and never open
+a second unit of work in the same task.** A nested unit of work waits for the write lock its own
+outer one holds; SQLite reports `database is locked` after the busy timeout, which is a
+deadlock with a timer on it. `test_nested_unit_of_work_in_one_task_fails_with_database_locked` in
+[`tests/sqlite/test_sqlite_concurrency.py`](../../tests/sqlite/test_sqlite_concurrency.py)
+shows it.
+
 ---
 
 ## 6. Never block the event loop
@@ -559,7 +574,17 @@ Two CR 15 changes (the hard close) show how far the overlay goes:
   upsert, so a stale update of the same user staged by another block and committed later would
   bring the user back. **A tombstone is only as good as the rule that serialises every writer of
   that record:** here, every write to a client or its login holds the client's lock. A database
-  would do better: its `UPDATE` of a deleted row matches nothing.
+  does better: its `UPDATE` of a deleted row matches nothing.
+
+**The same protocol over a real session (CR 16).**
+[`SqliteUnitOfWork`](../../src/banking/sqlite/unit_of_work.py) keeps the shape (one instance
+per operation, repositories only inside the block, "already active" refused) but has nothing
+to stage: SQLAlchemy's `AsyncSession` *is* the unit of work. `__aenter__` opens a session (no
+SQL yet: the transaction begins at the first statement) and builds the repositories on it;
+`__aexit__` commits or rolls back, and in a `finally` always closes the session, which hands
+the connection back to the pool. Two differences matter to callers: the commit is a real
+`await` that can **fail** (a lock timeout, a unique index, a stale version), and reads truly
+suspend, so other tasks run in between. See [SQLAlchemy](10-sqlalchemy.md).
 
 ### `@asynccontextmanager`: the shorter alternative
 

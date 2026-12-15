@@ -22,6 +22,8 @@ and cause pointless merge conflicts.
 Also ignored:
 
 - `.env`: local secrets and environment variables. Never commit credentials.
+- `*.db` with `*.db-wal`, `*.db-shm` and `*.db-journal`: local SQLite databases and their
+  companion files (CR 16). They hold personal data, so they never belong in git.
 - `.claude/settings.local.json`: personal Claude Code settings (the shared
   `.claude/settings.json` *is* committed).
 - Editor/OS clutter such as `.idea/` and `.DS_Store`.

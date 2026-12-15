@@ -39,24 +39,28 @@ class Account:
     """A client's account in one currency.
 
     The balance changes only through deposit/withdraw/transfer_to/pay_out; the status only
-    through close().
+    through close(). ``id`` is None for a new account (a fresh UUID is drawn); storage passes
+    the stored one.
 
     Raises (on construction):
-        TypeError: If client_id is not a UUID or currency is not a Currency.
+        TypeError: If client_id is not a UUID, currency is not a Currency, or id is neither a
+            UUID nor None.
     """
 
     # No history attribute: storing transactions is the ledger's job (CR 04), and __slots__
     # makes that structural (`account.transactions = []` raises AttributeError).
     __slots__ = ("_balance", "_status", "client_id", "currency", "id")
 
-    def __init__(self, client_id: UUID, currency: Currency) -> None:
+    def __init__(self, client_id: UUID, currency: Currency, *, id: UUID | None = None) -> None:
         # Type hints are not enforced at runtime, so guard untyped callers (JSON, REPL).
         # Money would reject a plain "USD" too, but its message would name Money, not Account.
         if not isinstance(client_id, UUID):
             raise TypeError(f"Account client_id must be a UUID, not {type(client_id).__name__}")
         if not isinstance(currency, Currency):
             raise TypeError(f"Account currency must be a Currency, not {type(currency).__name__}")
-        self.id: Final[UUID] = uuid4()
+        if id is not None and not isinstance(id, UUID):
+            raise TypeError(f"Account id must be a UUID or None, not {type(id).__name__}")
+        self.id: Final[UUID] = uuid4() if id is None else id
         # The client is referenced by ID, not held: clients and accounts are stored separately.
         self.client_id: Final[UUID] = client_id
         self.currency: Final[Currency] = currency
@@ -109,6 +113,44 @@ class Account:
                 initial_balance, client=client, performed_by=performed_by, clock=clock
             )
         return account, opening
+
+    @classmethod
+    def restore(
+        cls,
+        *,
+        id: UUID,
+        client_id: UUID,
+        currency: Currency,
+        balance: Money,
+        status: AccountStatus,
+    ) -> Self:
+        """Rebuild a stored account exactly, without replaying its ledger (storage adapters only).
+
+        It runs __init__, so the construction checks still apply, then sets the balance and
+        status from inside the class. A row is input like any other, so a state no Account
+        method can reach is refused.
+
+        Raises:
+            TypeError: If id, client_id, currency, balance or status has the wrong type.
+            ValueError: If balance is in another currency or negative, or a CLOSED account
+                holds money.
+        """
+        if not isinstance(id, UUID):
+            raise TypeError(f"Account id must be a UUID, not {type(id).__name__}")
+        account = cls(client_id, currency, id=id)
+        if not isinstance(balance, Money):
+            raise TypeError(f"Account balance must be Money, not {type(balance).__name__}")
+        if not isinstance(status, AccountStatus):
+            raise TypeError(f"Account status must be an AccountStatus, not {type(status).__name__}")
+        if balance.currency is not currency:
+            raise ValueError(f"Account balance must be in {currency}, not {balance.currency}")
+        if balance.amount < 0:
+            raise ValueError(f"Account balance must not be negative, got {balance}")
+        if status is AccountStatus.CLOSED and balance.amount != 0:
+            raise ValueError(f"A CLOSED account must hold no money, got {balance}")
+        account._balance = balance
+        account._status = status
+        return account
 
     @property
     def status(self) -> AccountStatus:

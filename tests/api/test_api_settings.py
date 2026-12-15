@@ -178,3 +178,60 @@ def test_settings_passed_explicitly_ignore_the_environment(
     )
 
     assert settings.access_token_minutes == 30
+
+
+# BANKING_DATABASE_URL (CR 16): unset means in-memory storage; set, a SQLite file.
+
+
+@pytest.mark.usefixtures("required_environment")
+def test_database_url_defaults_to_none() -> None:
+    assert load_settings().database_url is None  # None: in-memory storage, as before CR 16
+
+
+@pytest.mark.usefixtures("required_environment")
+def test_database_url_from_environment_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Relative to the working directory, which clean_environment made tmp_path.
+    monkeypatch.setenv("BANKING_DATABASE_URL", "sqlite+aiosqlite:///bank.db")
+
+    assert load_settings().database_url == "sqlite+aiosqlite:///bank.db"
+
+
+@pytest.mark.usefixtures("required_environment")
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite:///x.db",
+        "postgresql+asyncpg://user:not-a-real-password@host/db",
+        "sqlite+aiosqlite://",
+        "sqlite+aiosqlite:///:memory:",
+        "sqlite+aiosqlite:///file:x?mode=memory&uri=true",
+    ],
+    ids=["sync-driver", "postgresql", "no-database", "memory", "mode-memory"],
+)
+def test_invalid_database_url_is_rejected_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("BANKING_DATABASE_URL", url)
+
+    with pytest.raises(ValidationError) as caught:
+        load_settings()
+
+    assert [error["loc"] for error in caught.value.errors()] == [("database_url",)]
+    # Another driver's URL can carry a password: the text a traceback prints never shows it.
+    assert url not in str(caught.value)
+    assert "not-a-real-password" not in str(caught.value)
+
+
+@pytest.mark.usefixtures("required_environment")
+def test_empty_database_url_is_rejected_not_read_as_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fail loud: a substitution that expands to nothing must not silently switch to the
+    # in-memory store and lose data at the next restart. Unset the variable to use memory.
+    # (Not a case of the test above: "" is in every string, so its echo check can't apply.)
+    monkeypatch.setenv("BANKING_DATABASE_URL", "")
+
+    with pytest.raises(ValidationError) as caught:
+        load_settings()
+
+    assert [error["loc"] for error in caught.value.errors()] == [("database_url",)]

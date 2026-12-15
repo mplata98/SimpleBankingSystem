@@ -39,9 +39,10 @@ own settings.
 | Variable | Required | What it is |
 | --- | --- | --- |
 | `BANKING_JWT_SECRET_KEY` | yes | The key that signs login tokens. At least 32 characters; generate a random one. |
-| `BANKING_ADMIN_PASSWORD` | yes | The password of the first admin, created at every start. 15 to 128 characters. |
+| `BANKING_ADMIN_PASSWORD` | yes | The password of the first admin, used when the admin is created (at every start in memory; once with a database, see below). 15 to 128 characters. |
 | `BANKING_ADMIN_USERNAME` | no (default `admin`) | The first admin's username: 3 to 32 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit; stored in lower case. |
 | `BANKING_ACCESS_TOKEN_MINUTES` | no (default `30`) | How long a login token is valid, 1 to 1440 minutes. |
+| `BANKING_DATABASE_URL` | no (default: in memory) | Where the data lives (CR 16). Unset: in memory, lost at every restart. A `sqlite+aiosqlite:///` URL of a file: kept in that SQLite file. See [Keeping data: SQLite](#keeping-data-sqlite). |
 
 Locally, put them in a `.env` file in the project root. `.env` is in `.gitignore`: **never
 commit it**, and never put a real key or password anywhere else in the repository. Generate the
@@ -62,6 +63,42 @@ Variables exported in the shell take precedence over `.env`. If a required varia
 or any variable is invalid (including an admin username that breaks the username rules), the
 server stops at startup with a `ValidationError` naming the field, for example
 `admin_username` for `BANKING_ADMIN_USERNAME` (it never prints the value).
+
+### Keeping data: SQLite
+
+By default the data is in memory and lost when the server stops. To keep it, add a database URL
+to your `.env` (a placeholder path: the file is created if missing):
+
+```bash
+BANKING_DATABASE_URL=sqlite+aiosqlite:///./bank.db
+```
+
+Three slashes and a relative path (relative to the directory you start the server in), or four
+slashes for an absolute path. Only the `sqlite+aiosqlite` driver and a real file are accepted:
+`sqlite://` (the sync driver), other databases and in-memory SQLite (`:memory:`,
+`mode=memory`) stop the server at startup with a `ValidationError` naming `database_url`. An
+empty value (`BANKING_DATABASE_URL=`) is rejected the same way, so a substitution that
+expands to nothing never loses data silently: to use the in-memory store, unset the variable.
+
+- **What gets created.** At the first start, the six tables and `PRAGMA user_version = 1` (the
+  schema version), plus the WAL files `bank.db-wal` and `bank.db-shm` while the server runs.
+  The first admin is created from `BANKING_ADMIN_USERNAME` / `BANKING_ADMIN_PASSWORD`.
+- **Later starts** keep everything, the admin included: an existing admin is **not** changed,
+  so editing `BANKING_ADMIN_PASSWORD` does not change its password. If the admin username
+  belongs to a customer, the server refuses to start (`RuntimeError`).
+- **Schema version guard.** There is no migration tool yet. A database stamped with another
+  schema version stops the server at startup instead of being used half-matching. When the
+  schema first changes, that CR brings Alembic.
+- **Backups.** Copy the file while the server is stopped, or use SQLite's online backup while
+  it runs: `sqlite3 bank.db ".backup bank-backup.db"`. Don't copy `bank.db` alone while the
+  server runs: recent changes may still be in `bank.db-wal`.
+- **The file holds personal data** (names, usernames, password hashes). `*.db` and its
+  `-wal`, `-shm` and `-journal` companions are in `.gitignore`: never commit them, and keep
+  backups as private as the file. A hard close erases a client's data with an UPDATE and a
+  DELETE, but old values can stay in free pages or the WAL until SQLite overwrites them.
+- **Logs show SQL, never values.** The engine hides bound parameters in error messages
+  (`hide_parameters=True`). Never turn on SQLAlchemy's `echo` (or its `sqlalchemy.engine`
+  logger at INFO): it logs the values separately.
 
 **Logging in at `/docs`:** start the server, open `http://127.0.0.1:8000/docs`, click
 **Authorize**, and enter the admin's username and password. `/docs` then sends the token with

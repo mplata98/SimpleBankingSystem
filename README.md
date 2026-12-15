@@ -69,6 +69,7 @@ also the coding standards that humans and AI agents follow in this repo.
 | 7 | [Testing with pytest](docs/python-guide/07-testing.md) | Testing conventions and practices |
 | 8 | [Async with asyncio](docs/python-guide/08-async.md) | async/await, tasks, locks, pitfalls |
 | 9 | [Web APIs with FastAPI](docs/python-guide/09-fastapi.md) | Routes, schemas, dependency injection, authentication, API tests |
+| 10 | [Databases with SQLAlchemy](docs/python-guide/10-sqlalchemy.md) | Async ORM, sessions, custom types, SQLite transactions |
 
 ### Claude guide
 

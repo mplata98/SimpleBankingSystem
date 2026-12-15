@@ -7,6 +7,7 @@ is also called inside ``@pytest.mark.parametrize`` lists, where fixtures are not
 import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from types import TracebackType
 from typing import Final, override
 from uuid import UUID, uuid4
@@ -65,6 +66,16 @@ class SettableClock:
 
     def __call__(self) -> datetime:
         return self.now
+
+
+def sqlite_url(path: Path) -> str:
+    """The BANKING_DATABASE_URL of a SQLite file, for a path under the test's ``tmp_path``.
+
+    Never a path in the repository: a test database holds (made-up) personal data too, and each
+    test gets its own empty file.
+    """
+    # An absolute path gives four slashes: three for the URL form, one for the root.
+    return f"sqlite+aiosqlite:///{path}"
 
 
 def usd(amount: str) -> Money:

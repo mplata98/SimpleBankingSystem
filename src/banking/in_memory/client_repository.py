@@ -21,8 +21,8 @@ class InMemoryClientRepository:
         # ChainMap: lookups try `staged` first, then `committed`; writes go to `staged` only.
         self._view: Final = ChainMap(staged, committed)
 
-    # The methods are async without awaiting anything: they implement an async interface, so a
-    # database-backed repository could be swapped in without changing any caller.
+    # The methods are async without awaiting anything: they implement an async interface, so the
+    # database-backed repositories (banking.sqlite, CR 16) swap in without changing any caller.
 
     async def add(self, client: Client) -> None:
         """Stage a new client.

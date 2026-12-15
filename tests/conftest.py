@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from banking.account import Account
 from banking.api.dependencies import get_bank, get_settings
@@ -21,6 +22,7 @@ from banking.bank import Bank
 from banking.client import Client
 from banking.in_memory import InMemoryStorage, InMemoryUnitOfWork
 from banking.money import Currency
+from banking.sqlite import SqliteUnitOfWork, create_schema, create_sqlite_engine, session_maker
 from banking.unit_of_work import UnitOfWorkFactory
 from banking.user import Role, User
 from helpers import (
@@ -31,6 +33,7 @@ from helpers import (
     add_client,
     bearer,
     fixed_clock,
+    sqlite_url,
     usd,
 )
 
@@ -84,10 +87,62 @@ def new_uow(storage: InMemoryStorage) -> UnitOfWorkFactory:
     """Creates units of work over ``storage``, the way Bank receives them.
 
     Typed with the Protocol alias, so tests talk to the interfaces and mypy checks that
-    InMemoryUnitOfWork satisfies UnitOfWork. A future database adapter could parametrize this
-    fixture to run the same tests against it.
+    InMemoryUnitOfWork satisfies UnitOfWork. The contract tests run on every backend through
+    ``backend_uow`` instead; tests that reach into ``storage`` use this one.
     """
     return lambda: InMemoryUnitOfWork(storage)
+
+
+# The backends the shared contract tests run on (tests/shared/). Each param becomes part of the
+# test ID, so a failure names its backend: test_get_unknown_client_raises_client_not_found[memory].
+BACKENDS = ["memory", "sqlite"]
+
+
+@pytest.fixture(params=BACKENDS)
+async def backend_uow(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[UnitOfWorkFactory]:
+    """Creates units of work over an empty store of each backend in turn (contract tests).
+
+    ``params`` makes pytest run every test that uses this fixture once per backend: the pytest
+    counterpart of a JUnit abstract test class with one subclass per implementation, without
+    the inheritance. Separate from ``new_uow``, which many tests use to reach InMemoryStorage.
+    """
+    if request.param == "memory":
+        storage = InMemoryStorage()
+        yield lambda: InMemoryUnitOfWork(storage)
+    else:
+        # A new file per test, under tmp_path: never in the repository, never shared.
+        engine = create_sqlite_engine(sqlite_url(tmp_path / "bank.db"))
+        await create_schema(engine)
+        sessions = session_maker(engine)
+        yield lambda: SqliteUnitOfWork(sessions)
+        await engine.dispose()  # the teardown: close the pooled connections
+
+
+# SQLite-only tests (tests/sqlite/): a real database file per test, under tmp_path.
+
+
+@pytest.fixture
+async def sqlite_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
+    """An engine on a new SQLite file with the schema created; disposed after the test."""
+    engine = create_sqlite_engine(sqlite_url(tmp_path / "bank.db"))
+    await create_schema(engine)
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture
+def sqlite_new_uow(sqlite_engine: AsyncEngine) -> UnitOfWorkFactory:
+    """Creates SqliteUnitOfWorks over ``sqlite_engine``, the way Bank receives them."""
+    sessions = session_maker(sqlite_engine)
+    return lambda: SqliteUnitOfWork(sessions)
+
+
+@pytest.fixture
+def sqlite_bank(sqlite_new_uow: UnitOfWorkFactory) -> Bank:
+    """A Bank on SQLite, with a fixed clock: the same Bank class, another storage."""
+    return Bank(new_uow=sqlite_new_uow, clock=fixed_clock)
 
 
 @pytest.fixture

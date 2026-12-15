@@ -64,7 +64,7 @@ The scribe updates the status after every step.
 | 013 | Admin audit log | Done | [request](013-admin-audit-log/request.md) | [plan](013-admin-audit-log/plan.md) | [plan review 1](013-admin-audit-log/reviews/plan-review-1.md), [code review 1](013-admin-audit-log/reviews/code-review-1.md) | [notes](013-admin-audit-log/notes.md) |
 | 014 | Closing accounts and clients | Done | [request](014-closing-accounts-and-clients/request.md) | [plan](014-closing-accounts-and-clients/plan.md) | [plan review 1](014-closing-accounts-and-clients/reviews/plan-review-1.md), [code review 1](014-closing-accounts-and-clients/reviews/code-review-1.md) | [notes](014-closing-accounts-and-clients/notes.md) |
 | 015 | Hard close (anonymise client) | Done | [request](015-hard-close/request.md) | [plan](015-hard-close/plan.md) | [plan review 1](015-hard-close/reviews/plan-review-1.md), [code review 1](015-hard-close/reviews/code-review-1.md) | [notes](015-hard-close/notes.md) |
-| 016 | SQLite persistence | Dropped | [request](016-sqlite-persistence/request.md) | - | - | [notes](016-sqlite-persistence/notes.md) |
+| 016 | SQLite persistence | Done | [request](016-sqlite-persistence/request.md) | [plan](016-sqlite-persistence/plan.md) | [plan review 1](016-sqlite-persistence/reviews/plan-review-1.md), [plan review 2](016-sqlite-persistence/reviews/plan-review-2.md), [code review 1](016-sqlite-persistence/reviews/code-review-1.md) | [notes](016-sqlite-persistence/notes.md) |
 
 ---
 

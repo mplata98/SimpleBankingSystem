@@ -7,7 +7,7 @@ from typing import Final, override
 from uuid import UUID
 
 from banking.exceptions import TransactionNotFoundError
-from banking.transaction import Transaction
+from banking.transaction import Transaction, check_period_bounds
 
 
 class InMemoryTransactionRepository:
@@ -67,10 +67,7 @@ class InMemoryTransactionRepository:
         """
         # Checked up front, not left to the comparisons below: with an empty ledger nothing
         # would be compared, and a naive bound would be accepted silently.
-        _check_bound("start", start)
-        _check_bound("end", end)
-        if start is not None and end is not None and start > end:
-            raise ValueError(f"start must not be after end, got {start} and {end}")
+        check_period_bounds(start, end)
         matching = [
             transaction
             for transaction in self._view.values()
@@ -108,20 +105,3 @@ class InMemoryTransactionRepository:
         # Counts, never contents: entries hold client names (personal data).
         staged = len(self._view.maps[0])  # maps[0] is the writable layer: the staged dict
         return f"InMemoryTransactionRepository(transactions={len(self._view)}, staged={staged})"
-
-
-def _check_bound(name: str, bound: datetime | None) -> None:
-    """Raise if a date-range bound is not None or a timezone-aware datetime.
-
-    Raises:
-        TypeError: If bound is not a datetime (a plain ``date`` included).
-        ValueError: If bound is naive.
-    """
-    if bound is None:
-        return
-    if not isinstance(bound, datetime):
-        raise TypeError(f"{name} must be a datetime, not {type(bound).__name__}")
-    # The datetime docs' definition of "aware": utcoffset() returns a value. Aware datetimes in
-    # different zones compare as instants, so any zone works.
-    if bound.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware, got {bound!r}")

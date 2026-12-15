@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable
 from typing import Final
+from uuid import UUID
 
 import pytest
 
@@ -259,3 +260,77 @@ def test_users_are_equal_only_to_themselves(client: Client) -> None:
     # An entity: identity equality, like Client. Same fields, different user.
     assert user == user
     assert user != twin
+
+
+# ---------- Given ID and restore (CR 16: rebuilding a stored user) ----------
+
+USER_ID: Final = UUID("44444444-4444-4444-8444-444444444444")
+
+
+def test_user_with_given_id_keeps_it() -> None:
+    user = User(username="admin", password_hash=HASH, role=Role.ADMIN, id=USER_ID)
+
+    assert user.id == USER_ID
+
+
+def test_user_with_non_uuid_id_raises_type_error() -> None:
+    with pytest.raises(TypeError, match=re.escape("User id must be a UUID or None, not str")):
+        User(
+            username="admin",
+            password_hash=HASH,
+            role=Role.ADMIN,
+            id=str(USER_ID),  # type: ignore[arg-type]  # runtime guard
+        )
+
+
+@pytest.mark.parametrize("is_active", [True, False], ids=["active", "inactive"])
+def test_user_restore_keeps_is_active(client: Client, is_active: bool) -> None:
+    restored = User.restore(
+        id=USER_ID,
+        username="ann.smith",
+        password_hash=HASH,
+        role=Role.CUSTOMER,
+        client_id=client.id,
+        is_active=is_active,
+    )
+
+    assert restored.id == USER_ID
+    assert restored.username == "ann.smith"
+    assert restored.password_hash == HASH
+    assert restored.role is Role.CUSTOMER
+    assert restored.client_id == client.id
+    assert restored.is_active is is_active
+
+
+@pytest.mark.parametrize(
+    ("user_id", "is_active", "message"),
+    [
+        (str(USER_ID), True, "User id must be a UUID, not str"),
+        (USER_ID, 1, "User is_active must be a bool, not int"),
+    ],
+    ids=["str-id", "int-is-active"],
+)
+def test_user_restore_with_wrong_types_raises_type_error(
+    user_id: object, is_active: object, message: str
+) -> None:
+    with pytest.raises(TypeError, match=re.escape(message)):
+        User.restore(
+            id=user_id,  # type: ignore[arg-type]  # runtime guard
+            username="admin",
+            password_hash=HASH,
+            role=Role.ADMIN,
+            client_id=None,
+            is_active=is_active,  # type: ignore[arg-type]  # runtime guard
+        )
+
+
+def test_user_restore_runs_the_construction_rules() -> None:
+    with pytest.raises(ValueError, match=re.escape("A CUSTOMER user needs a client_id")):
+        User.restore(
+            id=USER_ID,
+            username="ann.smith",
+            password_hash=HASH,
+            role=Role.CUSTOMER,
+            client_id=None,
+            is_active=True,
+        )

@@ -1,7 +1,7 @@
 """Client: a bank customer, and the statuses a client can have."""
 
 from enum import StrEnum
-from typing import Final, override
+from typing import Final, Self, override
 from uuid import UUID, uuid4
 
 from banking.exceptions import (
@@ -32,8 +32,10 @@ class Client:
 
     The client holds no money; its accounts do (see Account).
 
+    ``id`` is None for a new client (a fresh UUID is drawn); storage passes the stored one.
+
     Raises (on construction):
-        TypeError: If name is not a str.
+        TypeError: If name is not a str, or id is neither a UUID nor None.
         InvalidClientNameError: If name is empty after stripping or longer than
             MAX_NAME_LENGTH (100) characters.
     """
@@ -43,12 +45,42 @@ class Client:
     # and `_status` (a name can't be both a slot and a property).
     __slots__ = ("_name", "_status", "id")
 
-    def __init__(self, name: str) -> None:
+    # `id` shadows the builtin inside __init__ only; it is the name callers know (client.id).
+    def __init__(self, name: str, *, id: UUID | None = None) -> None:
         self._name = _validated_name(name)
+        if id is not None and not isinstance(id, UUID):
+            raise TypeError(f"Client id must be a UUID or None, not {type(id).__name__}")
         # A random UUID, not a class-level counter: no shared state, unique without coordination.
-        # Final: mypy rejects any reassignment (Python does not enforce it at runtime).
-        self.id: Final[UUID] = uuid4()
+        # Final: mypy rejects any reassignment (Python does not enforce it at runtime), which is
+        # why a stored ID enters here and not through restore() setting it afterwards.
+        self.id: Final[UUID] = uuid4() if id is None else id
         self._status = ClientStatus.ACTIVE
+
+    @classmethod
+    def restore(cls, *, id: UUID, name: str, status: ClientStatus) -> Self:
+        """Rebuild a stored client exactly (storage adapters only).
+
+        An alternative constructor, like Account.open: it runs __init__, so every name rule
+        still applies, then sets the status from inside the class. A row is input like any
+        other, so a state no method can produce is refused.
+
+        Raises:
+            TypeError: If id is not a UUID or status is not a ClientStatus.
+            InvalidClientNameError: If the stored name breaks the name rules.
+            ValueError: If status is ANONYMISED but the name is not ANONYMISED_CLIENT_NAME
+                (a corrupt row would otherwise undo CR 15's erasure). The reverse is not
+                checked: an active client may be called "Anonymised client".
+        """
+        if not isinstance(id, UUID):
+            raise TypeError(f"Client id must be a UUID, not {type(id).__name__}")
+        if not isinstance(status, ClientStatus):
+            raise TypeError(f"Client status must be a ClientStatus, not {type(status).__name__}")
+        client = cls(name, id=id)
+        if status is ClientStatus.ANONYMISED and client.name != ANONYMISED_CLIENT_NAME:
+            # The stored name stays out of the message: it is the very data that was erased.
+            raise ValueError(f"An ANONYMISED client must bear the anonymised name (client {id})")
+        client._status = status
+        return client
 
     @property
     def name(self) -> str:

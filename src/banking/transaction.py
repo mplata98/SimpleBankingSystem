@@ -26,6 +26,36 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def check_period_bounds(start: datetime | None, end: datetime | None) -> None:
+    """Raise unless ``[start, end)`` is a valid period: each bound None or aware, in order.
+
+    Every ledger checks its period through this one function (CR 16 moved it here from the
+    in-memory ledger), so both storage backends reject the same bounds with the same messages.
+    Checked up front, not left to the comparisons: with an empty ledger nothing would be
+    compared, and a naive bound would be accepted silently.
+
+    Raises:
+        TypeError: If a bound is not a datetime (a plain ``date`` included).
+        ValueError: If a bound is naive (no time zone), or start is after end.
+    """
+    _check_bound("start", start)
+    _check_bound("end", end)
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"start must not be after end, got {start} and {end}")
+
+
+def _check_bound(name: str, bound: datetime | None) -> None:
+    """Raise if a period bound is not None or a timezone-aware datetime."""
+    if bound is None:
+        return
+    if not isinstance(bound, datetime):
+        raise TypeError(f"{name} must be a datetime, not {type(bound).__name__}")
+    # The datetime docs' definition of "aware": utcoffset() returns a value. Aware datetimes in
+    # different zones compare as instants, so any zone works.
+    if bound.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware, got {bound!r}")
+
+
 class TransactionType(StrEnum):
     """What kind of balance change a transaction records."""
 
@@ -49,7 +79,8 @@ class Transaction:
 
     Raises (on construction):
         ValueError: If timestamp's tzinfo is not datetime.UTC (naive, another zone, or a
-            zero-offset zone other than UTC, such as GMT or Europe/London in winter).
+            zero-offset zone other than UTC, such as GMT or Europe/London in winter), or
+            balance_after is not in the amount's currency.
     """
 
     account_id: UUID
@@ -66,12 +97,21 @@ class Transaction:
     title: str | None = None  # a transfer's title, or a closing payout's note
 
     def __post_init__(self) -> None:
-        """Check the timestamp, the one field that comes from injected code (the clock)."""
+        """Check the timestamp (it comes from injected code, the clock) and the currencies.
+
+        Account always builds consistent entries; the currency check is for entries rebuilt
+        from storage (CR 16), where a row is input like any other.
+        """
         # `is UTC`, not "offset is zero": Europe/London has offset 0 only in winter.
         # A naive datetime has tzinfo None, so this rejects it too.
         if self.timestamp.tzinfo is not UTC:
             raise ValueError(
                 f"Transaction timestamp must be timezone-aware UTC, got {self.timestamp!r}"
+            )
+        if self.balance_after.currency is not self.amount.currency:
+            raise ValueError(
+                f"Transaction balance_after must be in {self.amount.currency}, "
+                "the amount's currency"
             )
 
     @property

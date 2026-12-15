@@ -2,8 +2,9 @@
 
 These are ``typing.Protocol`` classes: structural interfaces. An implementation conforms by
 having matching methods, without inheriting from them (no ``implements``). mypy checks the match
-wherever an implementation is used as one of these types. In this package that is
-``banking.in_memory.unit_of_work``; a database implementation could be added later.
+wherever an implementation is used as one of these types: in ``banking.in_memory.unit_of_work``
+and ``banking.sqlite.unit_of_work`` (CR 16), the two implementations. The same contract tests
+(tests/shared/) run against both.
 
 Repositories are reached through a unit of work (``uow.clients``), never on their own: writes
 are staged there and committed together (see ``banking.unit_of_work``).
